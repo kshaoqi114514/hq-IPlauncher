@@ -7,7 +7,7 @@
 
 <p align="center">
   <code>Go 1.24</code>
-  <code>License: MIT</code>
+  <code>License: GPL-3.0</code>
   <code>Zero Dependencies</code>
   <code>Windows · Linux</code>
 </p>
@@ -588,7 +588,7 @@ exe 没有代码签名，且行为包含监听端口、建立 P2P 连接、发�
 或自行从源码构建。不要从非官方渠道下载二进制。
 
 **Q4：可以用于商业项目吗？**
-可以。项目使用 MIT 许可证，允许商用、修改、再分发，需保留版权与许可声明。
+可以。项目使用 GNU GPL v3.0 许可证，允许商用、修改、再分发；但分发修改后的衍生作品时必须以同一许可证开源，并保留版权与许可声明。
 
 **Q5：提示端口被占用怎么办？**
 换一个本机端口，或停止占用该端口的程序。
@@ -765,11 +765,12 @@ P2P 成功率按第 11 节口径统计，不把对称 NAT / UDP 被封的场景�
 
 ## 17. 许可证
 
-本项目使用 [MIT License](LICENSE)。
+本项目使用 [GNU General Public License v3.0](LICENSE)（GPL-3.0）。
 
 ```text
 Copyright (c) 2026 hq-IPlauncher contributors
 ```
 
-你可以自由使用、修改、分发本项目（包括商业用途），但需保留版权声明与许可声明。
+你可以自由使用、修改、分发本项目（包括商业用途），但分发修改后的衍生作品时
+必须以相同的 GPL-3.0 许可证开源，并保留版权声明与许可声明。
 本项目按「现状」提供，不附带任何明示或暗示的担保。
