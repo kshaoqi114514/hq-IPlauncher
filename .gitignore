@@ -1,0 +1,30 @@
+# 构建产物
+dist/
+*.exe
+# 仅忽略仓库根目录下的二进制，避免误伤 cmd/hq-IPlauncher 源码目录
+/hq-IPlauncher
+/hq-IPlauncher-server
+
+# 运行期配置与日志（含令牌、证书指纹等本机敏感数据）
+config.json
+server.json
+*.log
+runtime.lock
+
+# 证书与私钥
+*.crt
+*.key
+
+# 测试与覆盖率产物
+*.test
+coverage.out
+
+# 编辑器与 IDE
+.idea/
+.vscode/
+
+# 前端依赖（本项目前端为原生 HTML/CSS/JS，未使用构建工具，保留此项以防误提交）
+node_modules/
+
+# 操作系统杂项
+.DS_Store
