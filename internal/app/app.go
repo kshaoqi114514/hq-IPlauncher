@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -132,7 +133,7 @@ func New(assets fs.FS) (*App, error) {
 		quit:    make(chan struct{}),
 	}
 	a.log.SetEcho(nil)
-	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: "未检测", Message: "尚未开始"}
+	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: "未检测", Message: "尚未开始", Peers: []p2p.PeerInfo{}}
 	a.serverSt = relay.ServerStatus{
 		Running:     false,
 		PublicIP:    cfg.Server.PublicIP,
@@ -274,13 +275,26 @@ func (a *App) setP2P(st p2p.Status) {
 // 共享端与访问端共用同一份 P2P 状态快照，切换角色或模式时用它清掉残留的
 // 失败信息与打洞快照，避免出现在另一角色的面板上。
 func (a *App) resetP2PLocked() {
-	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: "未检测", Message: "尚未开始"}
+	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: "未检测", Message: "尚未开始", Peers: []p2p.PeerInfo{}}
 }
 
 func (a *App) setClient(st relay.ClientStatus) {
 	a.mu.Lock()
 	a.clientSt = st
+	// 首次观察到服务端证书指纹后立即落盘固定（TOFU），后续启动强制校验该指纹；
+	// 更换服务端地址时 startRelayClient 会先清空 RelayServerFP 重新学习。
+	learned := false
+	if a.cfg.RelayServerFP == "" && a.cfg.RelayServer != "" && len(st.ServerFP) == 64 {
+		if _, err := hex.DecodeString(st.ServerFP); err == nil {
+			a.cfg.RelayServerFP = st.ServerFP
+			learned = true
+		}
+	}
 	a.mu.Unlock()
+	if learned {
+		a.log.Infof("已记录并固定中转服务端证书指纹")
+		_ = a.saveConfig()
+	}
 }
 
 // State 返回当前状态快照。

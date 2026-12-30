@@ -2,12 +2,14 @@ package p2p
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"net"
 	"sync"
 	"time"
 
 	"hqip/internal/aeadchan"
+	"hqip/internal/link"
 	"hqip/internal/logx"
 	"hqip/internal/mux"
 	"hqip/internal/proto"
@@ -54,6 +56,18 @@ type Status struct {
 	CodeUsed   bool     `json:"codeUsed"`
 	ExpiresAt  int64    `json:"expiresAt"`
 	UPnP       bool     `json:"upnp"`
+	// Peers / PeerCount 仅共享端有值：同一连接码下当前在线的访问端列表（按接入先后排序），
+	// 访问端恒为空数组 / 0。旧字段 SAS/Path/PeerAddr 取最新接入的那台以保持兼容。
+	Peers     []PeerInfo `json:"peers"`
+	PeerCount int        `json:"peerCount"`
+}
+
+// PeerInfo 是共享端视角下一台已连接访问端的快照。
+type PeerInfo struct {
+	SAS      string `json:"sas"`
+	Path     string `json:"path"`
+	PeerAddr string `json:"peerAddr"`
+	Since    int64  `json:"since"`
 }
 
 // ShareConfig 是共享端配置。
@@ -91,7 +105,20 @@ var (
 	ErrReceiptTimeout = errors.New("回执打洞等待超时")
 )
 
-// ShareSession 是共享端会话。
+// sharePeer 是共享端视角下的一台已连接访问端及其独占隧道资源。
+type sharePeer struct {
+	fp       string // 访问端证书指纹（小写十六进制），作为设备去重键
+	sas      string
+	path     string
+	peerAddr string
+	since    int64
+	tc       *tls.Conn
+	mc       *mux.Conn
+	dg       datagramIO
+	lm       *link.Mux // 仅 UDP 路径非空；关闭时只摘除 Router 路由
+}
+
+// ShareSession 是共享端会话：同一个连接码可在有效期内接入多台访问端（上限 maxSharePeers）。
 type ShareSession struct {
 	cfg ShareConfig
 	g   *gathered
@@ -109,22 +136,23 @@ type ShareSession struct {
 	punchPkt   []byte
 	punchNonce [8]byte
 
-	mu     sync.Mutex
-	status Status
-	// receiptApplied / peerFP 记录是否已接受访问端回执码，以及回执声明的访问端证书指纹。
-	receiptApplied bool
-	peerFP         [32]byte
+	router *link.Router
 
-	settleOnce sync.Once
-	stop       chan struct{}
-	stopOnce   sync.Once
-	done       chan struct{}
-	settled    chan struct{}
-	watchdog   *time.Timer
+	mu          sync.Mutex
+	status      Status
+	peers       []*sharePeer
+	pendingFP   map[string]bool          // 正在握手（已预留名额）的访问端指纹
+	receipts    map[string]bool          // 已接受过回执的访问端指纹（同一设备只接受一次）
+	receiptDone map[string]chan struct{} // 每份回执对应的反向打洞停止信号
+	expired     bool
+
+	stop     chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+	watchdog *time.Timer
 
 	ln net.Listener
 	uc *net.UDPConn
-	mc *mux.Conn
 }
 
 // AccessSession 是访问端会话。

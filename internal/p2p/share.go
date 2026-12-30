@@ -4,19 +4,25 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
 	"time"
 
 	"hqip/internal/aeadchan"
+	"hqip/internal/frag"
 	"hqip/internal/link"
 	"hqip/internal/mux"
 	"hqip/internal/proto"
 	"hqip/internal/rudp"
 	"hqip/internal/tlsutil"
 )
+
+// maxSharePeers 是同一连接码下允许同时接入的访问端上限。
+const maxSharePeers = 8
 
 type established struct {
 	tc       *tls.Conn
@@ -25,7 +31,6 @@ type established struct {
 	path     string
 	peerAddr string
 	sas      string
-	udpOwned bool
 }
 
 // StartShare 准备共享端：探测 NAT、生成候选地址与一次性连接码，然后等待访问端。
@@ -100,21 +105,25 @@ func StartShare(ctx context.Context, cfg ShareConfig) (*ShareSession, error) {
 		return nil, errors.New("生成打洞报文失败")
 	}
 	s := &ShareSession{
-		cfg:        cfg,
-		g:          g,
-		id:         id,
-		kp:         kp,
-		code:       code,
-		codeID:     codeID,
-		psk:        psk,
-		mac:        mac,
-		punchPkt:   punchPkt,
-		punchNonce: punchNonce,
-		ln:         g.tcpLn,
-		uc:         g.udpConn,
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
-		settled:    make(chan struct{}),
+		cfg:         cfg,
+		g:           g,
+		id:          id,
+		kp:          kp,
+		code:        code,
+		codeID:      codeID,
+		psk:         psk,
+		mac:         mac,
+		punchPkt:    punchPkt,
+		punchNonce:  punchNonce,
+		router:      link.NewRouter(g.udpConn),
+		peers:       make([]*sharePeer, 0, maxSharePeers),
+		pendingFP:   make(map[string]bool),
+		receipts:    make(map[string]bool),
+		receiptDone: make(map[string]chan struct{}),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+		ln:          g.tcpLn,
+		uc:          g.udpConn,
 	}
 	publicAddr := ""
 	if g.report.Public.IsValid() {
@@ -135,14 +144,15 @@ func StartShare(ctx context.Context, cfg ShareConfig) (*ShareSession, error) {
 		PublicAddr: publicAddr,
 		UPnP:       hasUPnP,
 		Candidates: statusCandidates(g.candidates),
-		Message:    "连接码已生成，请发送给访问端（10 分钟内有效，仅可使用一次）",
+		Message:    "连接码已生成，请发送给访问端（10 分钟内有效，可接入多台设备）",
 		CodeUsed:   false,
 		ExpiresAt:  code.EXP,
+		Peers:      []PeerInfo{},
+		PeerCount:  0,
 	}
-	s.watchdog = time.AfterFunc(time.Until(time.Unix(code.EXP, 0)), func() {
-		s.fail("连接码已过期，请重新生成")
-	})
-	s.logf("P2P 共享端已就绪：%s，候选 %d 个，连接码有效期 10 分钟", g.report.Describe(), len(g.candidates))
+	s.watchdog = time.AfterFunc(time.Until(time.Unix(code.EXP, 0)), s.onCodeExpired)
+	s.logf("P2P 共享端已就绪：%s，候选 %d 个，连接码有效期 10 分钟，最多接入 %d 台设备",
+		g.report.Describe(), len(g.candidates), maxSharePeers)
 	go s.serve(protoName)
 	return s, nil
 }
@@ -161,6 +171,33 @@ func (s *ShareSession) stopped() bool {
 	}
 }
 
+// emit 把状态快照交给上层回调；调用前不得持有 s.mu。
+func (s *ShareSession) emit(st Status) {
+	if s.cfg.OnUpdate != nil {
+		s.cfg.OnUpdate(st)
+	}
+}
+
+// peersLocked 返回当前在线设备的只读快照，调用方必须持有 s.mu。
+func (s *ShareSession) peersLocked() []PeerInfo {
+	out := make([]PeerInfo, 0, len(s.peers))
+	for _, p := range s.peers {
+		out = append(out, PeerInfo{SAS: p.sas, Path: p.path, PeerAddr: p.peerAddr, Since: p.since})
+	}
+	return out
+}
+
+// refreshLegacyLocked 把旧单设备字段更新为最新接入的那台（peers 非空）或清空，调用方必须持有 s.mu。
+func (s *ShareSession) refreshLegacyLocked() {
+	if n := len(s.peers); n > 0 {
+		last := s.peers[n-1]
+		s.status.SAS, s.status.Path, s.status.PeerAddr = last.sas, last.path, last.peerAddr
+	} else {
+		s.status.SAS, s.status.Path, s.status.PeerAddr = "", "", ""
+	}
+}
+
+// fail 把会话置为失败并停止所有资源。已写入的 error 原因不会被子状态覆盖。
 func (s *ShareSession) fail(reason string) {
 	s.setStatus(func(st *Status) {
 		st.Phase = PhaseError
@@ -171,7 +208,7 @@ func (s *ShareSession) fail(reason string) {
 	s.Stop()
 }
 
-// Stop 停止共享端并释放资源。
+// Stop 停止共享端并释放全部资源；状态置为 stopped（已处于 error 时保留失败原因）。
 func (s *ShareSession) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stop)
@@ -181,19 +218,179 @@ func (s *ShareSession) Stop() {
 		if s.ln != nil {
 			_ = s.ln.Close()
 		}
-		if s.uc != nil {
-			_ = s.uc.Close()
-		}
 		s.mu.Lock()
-		if s.mc != nil {
-			_ = s.mc.Close()
+		peers := append([]*sharePeer(nil), s.peers...)
+		s.peers = nil
+		doneChans := make([]chan struct{}, 0, len(s.receiptDone))
+		for fp, ch := range s.receiptDone {
+			doneChans = append(doneChans, ch)
+			delete(s.receiptDone, fp)
 		}
 		s.mu.Unlock()
+		for _, ch := range doneChans {
+			close(ch)
+		}
+		for _, p := range peers {
+			if p.mc != nil {
+				_ = p.mc.Close()
+			}
+			if p.tc != nil {
+				_ = p.tc.Close()
+			}
+			if p.lm != nil {
+				_ = p.lm.Close()
+			}
+		}
+		if s.router != nil {
+			_ = s.router.Close()
+		} else if s.uc != nil {
+			_ = s.uc.Close()
+		}
+		s.setStatus(func(st *Status) {
+			if st.Phase != PhaseError {
+				st.Phase = PhaseStopped
+				st.Message = "已停止"
+				st.Error = ""
+			}
+			// 连接码/回执一旦停止即失效，清空避免界面继续展示可复制的旧码。
+			st.Code = ""
+			st.Receipt = ""
+			st.Peers = []PeerInfo{}
+			st.PeerCount = 0
+			st.SAS, st.Path, st.PeerAddr = "", "", ""
+		})
 	})
+}
+
+// onCodeExpired 在连接码到期时执行：只停止接纳新设备，已建立的隧道不受影响；
+// 若当前没有任何在线设备则直接以过期失败结束会话。
+func (s *ShareSession) onCodeExpired() {
+	s.mu.Lock()
+	if s.expired || s.stopped() {
+		s.mu.Unlock()
+		return
+	}
+	s.expired = true
+	empty := len(s.peers) == 0
+	if empty {
+		s.mu.Unlock()
+		s.fail("连接码已过期，请重新生成")
+		return
+	}
+	// 还在等回执的设备无法再接入，停止其反向打洞协程。
+	for fp, ch := range s.receiptDone {
+		close(ch)
+		delete(s.receiptDone, fp)
+	}
+	s.status.Message = "连接码已过期，新设备无法接入，已连接设备不受影响"
+	st := s.status
+	s.mu.Unlock()
+	if s.ln != nil {
+		_ = s.ln.Close() // 关闭 TCP 监听拒绝新接入；UDP 新打洞由 expired 标志拦截
+	}
+	s.emit(st)
+}
+
+func (s *ShareSession) reservePeer(fpHex string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.expired || s.stopped() {
+		return false
+	}
+	if s.pendingFP[fpHex] {
+		return false
+	}
+	for _, p := range s.peers {
+		if p.fp == fpHex {
+			return false
+		}
+	}
+	if len(s.peers)+len(s.pendingFP) >= maxSharePeers {
+		return false
+	}
+	s.pendingFP[fpHex] = true
+	return true
+}
+
+func (s *ShareSession) releasePeer(fpHex string) {
+	s.mu.Lock()
+	delete(s.pendingFP, fpHex)
+	s.mu.Unlock()
+}
+
+// addPeer 把已完成握手的访问端加入在线列表；失败时调用方负责关闭连接并释放预留名额。
+func (s *ShareSession) addPeer(p *sharePeer) bool {
+	s.mu.Lock()
+	if s.stopped() || s.expired || !s.pendingFP[p.fp] || len(s.peers) >= maxSharePeers {
+		s.mu.Unlock()
+		return false
+	}
+	for _, x := range s.peers {
+		if x.fp == p.fp {
+			s.mu.Unlock()
+			return false
+		}
+	}
+	delete(s.pendingFP, p.fp)
+	s.peers = append(s.peers, p)
+	count := len(s.peers)
+	s.status.Phase = PhaseConnected
+	s.status.CodeUsed = true
+	s.status.Peers = s.peersLocked()
+	s.status.PeerCount = count
+	s.refreshLegacyLocked()
+	s.status.Message = fmt.Sprintf("已连接 %d 台设备，仍可继续接入新设备", count)
+	st := s.status
+	s.mu.Unlock()
+	s.emit(st)
+	return true
+}
+
+// removePeer 在单台访问端断开后更新在线列表与阶段：
+// 仍有设备在线保持 connected；全部断开且码未过期回到 waiting；码已过期则结束会话。
+func (s *ShareSession) removePeer(p *sharePeer) {
+	s.mu.Lock()
+	idx := -1
+	for i, x := range s.peers {
+		if x == p {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.peers = append(s.peers[:idx], s.peers[idx+1:]...)
+	count := len(s.peers)
+	if count == 0 {
+		if s.expired {
+			s.mu.Unlock()
+			s.fail("连接码已过期，请重新生成")
+			return
+		}
+		s.status.Phase = PhaseWaiting
+		s.status.Peers = []PeerInfo{}
+		s.status.PeerCount = 0
+		s.refreshLegacyLocked()
+		s.status.Message = "对端已断开，等待新的访问端接入"
+		st := s.status
+		s.mu.Unlock()
+		s.emit(st)
+		return
+	}
+	s.status.Peers = s.peersLocked()
+	s.status.PeerCount = count
+	s.refreshLegacyLocked()
+	s.status.Message = fmt.Sprintf("已连接 %d 台设备，仍可继续接入新设备", count)
+	st := s.status
+	s.mu.Unlock()
+	s.emit(st)
 }
 
 func (s *ShareSession) serve(protoName string) {
 	defer close(s.done)
+	defer s.g.cleanup()
 	defer func() {
 		if r := recover(); r != nil {
 			s.logError("P2P 共享端内部错误：%v", r)
@@ -206,50 +403,36 @@ func (s *ShareSession) serve(protoName string) {
 			s.Stop()
 		}
 	}()
-	result := make(chan *established, 2)
-	go s.acceptTCP(result)
-	go s.acceptUDP(result)
-	select {
-	case est := <-result:
-		if est == nil {
-			return
-		}
-		s.activate(est, protoName)
-	case <-s.stop:
-	}
-	s.g.cleanup()
+	go s.acceptTCP(protoName)
+	go s.acceptUDP(protoName)
+	<-s.stop
 }
 
-func (s *ShareSession) activate(est *established, protoName string) {
-	s.watchdog.Stop()
-	s.mu.Lock()
-	s.mc = est.mc
-	s.mu.Unlock()
-	s.setStatus(func(st *Status) {
-		st.Phase = PhaseConnected
-		st.Path = est.path
-		st.SAS = est.sas
-		st.PeerAddr = est.peerAddr
-		st.CodeUsed = true
-		st.Message = "隧道已建立，请与对方核对校验码"
-	})
-	s.logf("P2P 隧道已建立：路径=%s 对端=%s 校验码=%s", est.path, est.peerAddr, est.sas)
-
-	s.serveTunnel(est.mc, est.dg, protoName)
-	_ = est.tc.Close()
-	s.setStatus(func(st *Status) {
-		if st.Phase == PhaseConnected {
-			st.Phase = PhaseStopped
-			st.Message = "对端已断开连接"
+// servePeer 单台访问端的转发循环：隧道结束后关闭其连接并更新在线列表。
+func (s *ShareSession) servePeer(p *sharePeer, protoName string) {
+	defer func() {
+		if p.mc != nil {
+			_ = p.mc.Close()
 		}
-	})
+		if p.tc != nil {
+			_ = p.tc.Close()
+		}
+		if p.lm != nil {
+			_ = p.lm.Close()
+		}
+		s.removePeer(p)
+	}()
+	target := localServiceAddr(s.cfg.LocalHost, s.cfg.LocalPort)
+	enableTCP := protoName == "tcp" || protoName == "both"
+	enableUDP := protoName == "udp" || protoName == "both"
+	go serveTunnelTCP(p.mc, target, enableTCP)
+	go serveTunnelUDP(p.dg, target, enableUDP)
+	<-p.mc.Done()
 }
 
-// ApplyReceipt 接受访问端回传的回执码（HQ2-），向访问端的候选地址主动打洞。
-//
-// 当双方都位于端口受限 NAT（NAT3）之后时，访问端发往共享端公网映射地址的首包
-// 会被共享端 NAT 的过滤规则丢弃，单向连接码无法打通；共享端按回执先向访问端
-// 出站后，NAT 才会放行访问端的入站包，随后访问端收到共享端打洞报文即可建立隧道。
+// ApplyReceipt 接受访问端回传的回执码（HQ2-），向该访问端的候选地址主动打洞。
+// waiting 与 connected 状态下都可提交，同一会话按访问端证书指纹去重后支持多次提交，
+// 每份回执对应接入一台新设备。
 func (s *ShareSession) ApplyReceipt(text string) error {
 	r, err := proto.DecodeReceipt(text, s.psk)
 	if err != nil {
@@ -284,29 +467,51 @@ func (s *ShareSession) ApplyReceipt(text string) error {
 	if len(targets) == 0 {
 		return errors.New("回执码中没有可用的 UDP 地址")
 	}
+	fpHex := hex.EncodeToString(fp[:])
 
 	s.mu.Lock()
-	if s.status.Phase != PhaseWaiting {
+	if s.stopped() || s.expired {
 		s.mu.Unlock()
-		return errors.New("共享端当前不在等待连接状态")
+		return errors.New("共享端当前不在可接受回执码的状态")
 	}
-	if s.receiptApplied {
+	if s.status.Phase != PhaseWaiting && s.status.Phase != PhaseConnected {
 		s.mu.Unlock()
-		return errors.New("已接受过回执码，正在打洞，请勿重复提交")
+		return errors.New("共享端当前不在可接受回执码的状态")
 	}
-	s.receiptApplied = true
-	s.peerFP = fp
+	if s.receipts[fpHex] {
+		s.mu.Unlock()
+		return errors.New("该回执码已提交过，正在打洞，请勿重复提交")
+	}
+	if s.pendingFP[fpHex] {
+		s.mu.Unlock()
+		return errors.New("该设备正在接入，请勿重复提交")
+	}
+	for _, p := range s.peers {
+		if p.fp == fpHex {
+			s.mu.Unlock()
+			return errors.New("该设备已连接，无需重复提交回执码")
+		}
+	}
+	if len(s.peers)+len(s.pendingFP) >= maxSharePeers {
+		s.mu.Unlock()
+		return fmt.Errorf("已达到最大接入设备数（%d 台），无法再接入新设备", maxSharePeers)
+	}
+	s.receipts[fpHex] = true
+	done := make(chan struct{})
+	s.receiptDone[fpHex] = done
+	s.status.Message = "已收到访问端回执码，正在双向打洞…"
+	st := s.status
 	s.mu.Unlock()
 
 	s.logf("已接受访问端回执码：%d 个目标地址，开始反向打洞", len(targets))
-	s.setStatus(func(st *Status) { st.Message = "已收到访问端回执码，正在双向打洞…" })
-	go s.punchPeer(targets)
+	s.emit(st)
+	go s.punchPeer(targets, done)
 	return nil
 }
 
-// punchPeer 按回执向访问端候选地址周期发送共享端打洞报文，
-// 直到隧道建立（settled）、会话停止或连接码过期（watchdog 触发 Stop）。
-func (s *ShareSession) punchPeer(targets []*net.UDPAddr) {
+// punchPeer 按回执向该访问端的候选地址周期发送共享端打洞报文，
+// 直到该设备接入（stopReceiptPunch 关闭 done）、会话停止或连接码到期。
+func (s *ShareSession) punchPeer(targets []*net.UDPAddr, done <-chan struct{}) {
 	tick := time.NewTicker(sharePunchInterval)
 	defer tick.Stop()
 	for {
@@ -316,32 +521,32 @@ func (s *ShareSession) punchPeer(targets []*net.UDPAddr) {
 		select {
 		case <-s.stop:
 			return
-		case <-s.settled:
+		case <-done:
 			return
 		case <-tick.C:
 		}
 	}
 }
 
-// rejectPeer 在已接受回执时校验访问端打洞报文的证书指纹必须与回执一致。
-func (s *ShareSession) rejectPeer(m *punchMsg) bool {
+func (s *ShareSession) stopReceiptPunch(fpHex string) {
 	s.mu.Lock()
-	applied, fp := s.receiptApplied, s.peerFP
-	s.mu.Unlock()
-	if !applied {
-		return false
+	ch := s.receiptDone[fpHex]
+	if ch != nil {
+		delete(s.receiptDone, fpHex)
 	}
-	return subtle.ConstantTimeCompare(m.fp[:], fp[:]) != 1
+	s.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
 }
 
-// receiptUsed 返回本次会话是否使用了回执码打洞。
-func (s *ShareSession) receiptUsed() bool {
+func (s *ShareSession) receiptSubmitted(fpHex string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.receiptApplied
+	return s.receipts[fpHex]
 }
 
-func (s *ShareSession) acceptTCP(result chan<- *established) {
+func (s *ShareSession) acceptTCP(protoName string) {
 	sem := make(chan struct{}, 8)
 	var attempts atomic.Int64
 	for {
@@ -349,7 +554,7 @@ func (s *ShareSession) acceptTCP(result chan<- *established) {
 		if err != nil {
 			return
 		}
-		if attempts.Add(1) > 128 {
+		if attempts.Add(1) > 512 {
 			_ = c.Close()
 			continue
 		}
@@ -361,12 +566,12 @@ func (s *ShareSession) acceptTCP(result chan<- *established) {
 		}
 		go func(c net.Conn) {
 			defer func() { <-sem }()
-			s.handleTCP(c, result)
+			s.handleTCP(c, protoName)
 		}(c)
 	}
 }
 
-func (s *ShareSession) handleTCP(c net.Conn, result chan<- *established) {
+func (s *ShareSession) handleTCP(c net.Conn, protoName string) {
 	defer func() {
 		if r := recover(); r != nil {
 			_ = c.Close()
@@ -383,6 +588,17 @@ func (s *ShareSession) handleTCP(c net.Conn, result chan<- *established) {
 		_ = c.Close()
 		return
 	}
+	fpHex := hex.EncodeToString(m.fp[:])
+	if !s.reservePeer(fpHex) {
+		_ = c.Close()
+		return
+	}
+	added := false
+	defer func() {
+		if !added {
+			s.releasePeer(fpHex)
+		}
+	}()
 	if _, err := c.Write(s.punchPkt); err != nil {
 		_ = c.Close()
 		return
@@ -404,14 +620,23 @@ func (s *ShareSession) handleTCP(c net.Conn, result chan<- *established) {
 		path = "本机回环直连"
 	}
 	sas := tlsutil.SAS(s.psk, s.id.Fingerprint, m.fp)
-	s.settle(result, &established{
-		tc:       tc,
-		mc:       mc,
-		dg:       muxDatagram{m: mc},
+	p := &sharePeer{
+		fp:       fpHex,
+		sas:      sas,
 		path:     path,
 		peerAddr: peerAddr,
-		sas:      sas,
-	})
+		since:    time.Now().Unix(),
+		tc:       tc,
+		mc:       mc,
+		dg:       frag.New(muxDatagram{m: mc}, aeadchan.MaxPlaintext),
+	}
+	if !s.addPeer(p) {
+		_ = tc.Close()
+		return
+	}
+	added = true
+	s.stopReceiptPunch(fpHex)
+	go s.servePeer(p, protoName)
 }
 
 func remoteIP(c net.Conn) net.IP {
@@ -421,104 +646,70 @@ func remoteIP(c net.Conn) net.IP {
 	return nil
 }
 
-// acceptUDP 在打洞套接字上等待访问端，认证成功后接管该套接字。
-//
-// 有两条进入可靠层握手的路径：
-//   - 访问端先发来打洞报文（普通直连路径）：回复共享端打洞报文后等待 'R'/'D' 首包；
-//   - 共享端按回执码主动打洞后，访问端可能先收到共享端的报文并直接进入可靠层：
-//     此时要求该来源地址此前已通过打洞报文认证，否则忽略（可靠层会自动重传）。
-func (s *ShareSession) acceptUDP(result chan<- *established) {
-	buf := make([]byte, 2048)
-	var punch *punchMsg
-	punchFrom := ""
+// acceptUDP 在共享端打洞套接字上等待访问端的打洞报文（由 link.Router 统一读包后投递）。
+// 每台通过 HMAC 认证且未过期的访问端都会启动独立的 RUDP + TLS + AEAD 通道。
+func (s *ShareSession) acceptUDP(protoName string) {
 	for {
-		_ = s.g.udpConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		n, from, err := s.g.udpConn.ReadFromUDP(buf)
-		if err != nil {
-			if s.stopped() {
-				return
-			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
+		select {
+		case <-s.stop:
 			return
-		}
-		if n == 0 {
-			continue
-		}
-		if buf[0] == link.MagicRudp || buf[0] == link.MagicDgram {
-			if punch == nil || from.String() != punchFrom {
+		case in := <-s.router.Control():
+			if in.From == nil || len(in.Data) != punchLen {
 				continue
 			}
-			s.serveUDPPeer(from, punch, result)
-			return
-		}
-		if n != punchLen {
-			continue
-		}
-		m, err := decodePunch(buf[:n], s.mac, roleAccess)
-		if err != nil || m.id != s.codeID {
-			continue
-		}
-		if s.rejectPeer(m) {
-			continue
-		}
-		punch, punchFrom = m, from.String()
-		for i := 0; i < 3; i++ {
-			_, _ = s.g.udpConn.WriteToUDP(s.punchPkt, from)
-			time.Sleep(60 * time.Millisecond)
-		}
-		// 等待访问端切换到可靠层，期间继续回应重复的打洞包。
-		_ = s.g.udpConn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		for {
-			n2, from2, err := s.g.udpConn.ReadFromUDP(buf)
-			if err != nil {
-				break
-			}
-			if from2.String() != from.String() || n2 == 0 {
+			m, err := decodePunch(in.Data, s.mac, roleAccess)
+			if err != nil || m.id != s.codeID {
 				continue
 			}
-			if buf[0] == link.MagicRudp || buf[0] == link.MagicDgram {
-				break
+			fpHex := hex.EncodeToString(m.fp[:])
+			if !s.reservePeer(fpHex) {
+				continue
 			}
-			if n2 == punchLen {
-				_, _ = s.g.udpConn.WriteToUDP(s.punchPkt, from)
-			}
+			from := in.From
+			go s.serveUDPPeer(from, m, fpHex, protoName)
 		}
-		s.serveUDPPeer(from, punch, result)
-		return
 	}
 }
 
-// serveUDPPeer 在打洞套接字上与已认证的访问端建立 RUDP + TLS + 加密数据报通道。
-// 失败时关闭套接字；无论成败调用方随后都会退出 acceptUDP。
-func (s *ShareSession) serveUDPPeer(from *net.UDPAddr, m *punchMsg, result chan<- *established) {
-	lm := link.New(s.g.udpConn, from)
-	ep := lm.Endpoint(link.MagicRudp)
-	sess := rudp.NewSession(ep, rudp.RoleServer)
+// serveUDPPeer 与一台访问端建立共享同一打洞端口的 RUDP + TLS + 加密数据报通道。
+func (s *ShareSession) serveUDPPeer(from *net.UDPAddr, m *punchMsg, fpHex, protoName string) {
+	added := false
+	lm := s.router.NewPeer(from)
+	defer func() {
+		if !added {
+			_ = lm.Close()
+			s.releasePeer(fpHex)
+		}
+	}()
+	// 回发共享端打洞报文：让访问端确认本端映射地址并进入可靠层握手（发 3 次提升弱网成功率）。
+	for i := 0; i < 3; i++ {
+		if _, err := s.uc.WriteToUDP(s.punchPkt, from); err != nil {
+			return
+		}
+		if i < 2 {
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	sess := rudp.NewSession(lm.Endpoint(link.MagicRudp), rudp.RoleServer)
 	hctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := sess.Run(hctx)
 	cancel()
 	if err != nil {
-		lm.Close()
 		s.logError("UDP 打洞后可靠层握手失败：%v", err)
 		return
 	}
 	tc, err := tlsServer(rudp.NewConn(sess), s.id, m.fp)
 	if err != nil {
-		lm.Close()
 		s.logError("UDP 打洞后 TLS 握手失败：%v", err)
 		return
 	}
 	if err := verifyPeerFP(tc, m.fp); err != nil {
 		_ = tc.Close()
-		lm.Close()
 		return
 	}
 	secret, err := s.kp.Shared(m.pub)
 	if err != nil {
 		_ = tc.Close()
-		lm.Close()
 		return
 	}
 	// 使用会话固定的 punchNonce：访问端收到的可能是应答，也可能是共享端按回执
@@ -526,51 +717,34 @@ func (s *ShareSession) serveUDPPeer(from *net.UDPAddr, m *punchMsg, result chan<
 	sendKey, recvKey, err := sessionKeys(secret, s.codeID[:], m.nonce[:], s.punchNonce[:], true)
 	if err != nil {
 		_ = tc.Close()
-		lm.Close()
 		return
 	}
 	ch, err := aeadchan.NewChannel(lm.Endpoint(link.MagicDgram), sendKey, recvKey)
 	if err != nil {
 		_ = tc.Close()
-		lm.Close()
 		return
 	}
 	path := "UDP 打洞"
-	if s.receiptUsed() {
+	if s.receiptSubmitted(fpHex) {
 		path = "UDP 回执打洞"
 	}
 	sas := tlsutil.SAS(s.psk, s.id.Fingerprint, m.fp)
-	s.settle(result, &established{
-		tc:       tc,
-		mc:       mux.NewServer(tc),
-		dg:       linkDatagram{ch: ch},
+	p := &sharePeer{
+		fp:       fpHex,
+		sas:      sas,
 		path:     path,
 		peerAddr: from.String(),
-		sas:      sas,
-		udpOwned: true,
-	})
-}
-
-// settle 把已通过认证的隧道提交给 serve()。只有第一份握手会被接受；
-// 同码并发时落败的访问端（第二份及之后的握手）会被立即关闭连接，
-// 避免访问端各自显示“已连接”、却只有胜出一方能通数据的假连接。
-func (s *ShareSession) settle(result chan<- *established, est *established) {
-	first := false
-	s.settleOnce.Do(func() {
-		first = true
-		close(s.settled)
-		select {
-		case result <- est:
-		default:
-			_ = est.tc.Close()
-			return
-		}
-		_ = s.ln.Close()
-		if !est.udpOwned {
-			_ = s.g.udpConn.Close()
-		}
-	})
-	if !first {
-		_ = est.tc.Close()
+		since:    time.Now().Unix(),
+		tc:       tc,
+		mc:       mux.NewServer(tc),
+		dg:       frag.New(linkDatagram{ch: ch}, aeadchan.MaxPlaintext),
+		lm:       lm,
 	}
+	if !s.addPeer(p) {
+		_ = tc.Close()
+		return
+	}
+	added = true
+	s.stopReceiptPunch(fpHex)
+	go s.servePeer(p, protoName)
 }

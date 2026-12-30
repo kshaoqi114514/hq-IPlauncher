@@ -356,13 +356,3 @@ func (v *visitorUDP) readRemote() {
 		_, _ = v.conn.WriteToUDP(pkt[4:], addr)
 	}
 }
-
-// serveTunnel 在共享端开启 TCP/UDP 转发直到隧道关闭。
-func (s *ShareSession) serveTunnel(mc *mux.Conn, dg datagramIO, proto string) {
-	target := localServiceAddr(s.cfg.LocalHost, s.cfg.LocalPort)
-	enableTCP := proto == "tcp" || proto == "both"
-	enableUDP := proto == "udp" || proto == "both"
-	go serveTunnelTCP(mc, target, enableTCP)
-	go serveTunnelUDP(dg, target, enableUDP)
-	<-mc.Done()
-}

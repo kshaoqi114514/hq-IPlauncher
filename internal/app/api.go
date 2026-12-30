@@ -376,7 +376,7 @@ func (a *App) handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 	a.stopAll()
 	a.mu.Lock()
-	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: a.p2p.NATLabel, Message: "已停止"}
+	a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: a.p2p.NATLabel, Message: "已停止", Peers: []p2p.PeerInfo{}}
 	// 中转客户端随 stopAll 停止：立即把状态置为已停止，避免 /stop 刚返回时
 	// 状态里还残留 connected / connecting（随后 client.Run 退出也会再次写入 stopped）。
 	if a.clientSt.Phase != "idle" && a.clientSt.Phase != "stopped" {
@@ -537,7 +537,7 @@ func (a *App) startShare(tunnelID string, port int, protoName string) error {
 	a.active = "p2p-share"
 	a.busy = true
 	a.lastErr = ""
-	a.p2p = p2p.Status{Phase: p2p.PhasePreparing, Message: "正在探测 NAT 并收集候选地址…", NATLabel: "探测中"}
+	a.p2p = p2p.Status{Phase: p2p.PhasePreparing, Message: "正在探测 NAT 并收集候选地址…", NATLabel: "探测中", Peers: []p2p.PeerInfo{}}
 	stun := append([]string(nil), a.cfg.STUN...)
 	ctx, cancel := context.WithCancel(context.Background())
 	a.p2pCancel = cancel
@@ -556,6 +556,17 @@ func (a *App) startShare(tunnelID string, port int, protoName string) error {
 		})
 		if err != nil {
 			cancel()
+			// 用户在“准备中”（NAT 探测/收集候选）阶段主动停止：收敛为已停止，不显示成错误。
+			if ctx.Err() != nil {
+				a.mu.Lock()
+				a.p2p = p2p.Status{Phase: p2p.PhaseStopped, NATLabel: "未检测", Message: "已停止", Peers: []p2p.PeerInfo{}}
+				if a.active == "p2p-share" {
+					a.active = ""
+					a.busy = false
+				}
+				a.mu.Unlock()
+				return
+			}
 			a.fail("p2p-share", err)
 			// 共享端同步启动失败时同样没有会话与 OnUpdate 回调，避免状态停留在 preparing。
 			a.mu.Lock()
@@ -616,7 +627,7 @@ func (a *App) startAccess(code string, port int) error {
 	a.active = "p2p-access"
 	a.busy = true
 	a.lastErr = ""
-	a.p2p = p2p.Status{Phase: p2p.PhaseConnecting, Message: "正在解析连接码…"}
+	a.p2p = p2p.Status{Phase: p2p.PhaseConnecting, Message: "正在解析连接码…", Peers: []p2p.PeerInfo{}}
 	stun := append([]string(nil), a.cfg.STUN...)
 	ctx, cancel := context.WithCancel(context.Background())
 	a.p2pCancel = cancel

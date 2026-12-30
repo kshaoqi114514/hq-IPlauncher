@@ -16,6 +16,7 @@ import (
 
 	"hqip/internal/aeadchan"
 	"hqip/internal/config"
+	"hqip/internal/frag"
 	"hqip/internal/logx"
 	"hqip/internal/netx"
 	"hqip/internal/proto"
@@ -80,6 +81,13 @@ type clientUDPConn struct {
 	id   uint32
 }
 
+// udpRoute 是一个 UDP 外网标签到本机目标端口的映射。
+// 端口范围隧道中每个外网端口对应不同标签与本机端口，不能统一落到起始端口。
+type udpRoute struct {
+	tunnel    *clientTunnel
+	localPort int
+}
+
 type clientSession struct {
 	conn      *tls.Conn
 	wmu       sync.Mutex
@@ -88,8 +96,9 @@ type clientSession struct {
 	publicIP  string
 	dataPort  int
 	tunnels   map[string]*clientTunnel
-	byTag     map[uint32]*clientTunnel
+	byTag     map[uint32]udpRoute
 	udp       *aeadchan.Channel
+	udpFrag   *frag.Chan
 	udpConn   *net.UDPConn
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -322,7 +331,7 @@ func (c *Client) session(ctx context.Context) error {
 	sess := &clientSession{
 		conn:    tc,
 		tunnels: make(map[string]*clientTunnel),
-		byTag:   make(map[uint32]*clientTunnel),
+		byTag:   make(map[uint32]udpRoute),
 		closed:  make(chan struct{}),
 	}
 	c.mu.Lock()
@@ -445,7 +454,11 @@ func (c *Client) session(ctx context.Context) error {
 			}
 			byID[r.ID] = ct
 			for _, pm := range r.Ports {
-				sess.byTag[pm.Tag] = ct
+				localPort, ok := udpLocalPort(r.RemoteStart, r.RemoteEnd, ct.localPort, pm.External)
+				if !ok {
+					continue
+				}
+				sess.byTag[pm.Tag] = udpRoute{tunnel: ct, localPort: localPort}
 			}
 		}
 		views = append(views, v)
@@ -560,11 +573,14 @@ func (c *Client) handleOpen(sess *clientSession, m *message) {
 	if t == nil {
 		return
 	}
-	offset := m.Port - t.remoteStart
-	if offset < 0 || t.localPort+offset > 65535 {
+	// 外网端口必须落在登记时声明的 [remoteStart, remoteEnd] 内，
+	// 防止被控服务端用越界端口让客户端连接范围外的本机服务。
+	localPort, ok := udpLocalPort(t.remoteStart, t.remoteEnd, t.localPort, m.Port)
+	if !ok {
+		c.logf("服务端请求的外网端口 %d 超出隧道范围 %d-%d", m.Port, t.remoteStart, t.remoteEnd)
 		return
 	}
-	target := net.JoinHostPort(t.localHost, strconv.Itoa(t.localPort+offset))
+	target := net.JoinHostPort(t.localHost, strconv.Itoa(localPort))
 	svc, err := net.DialTimeout("tcp", target, 5*time.Second)
 	if err != nil {
 		c.logf("无法连接本机服务 %s：%v", target, err)
@@ -669,6 +685,7 @@ func (c *Client) startUDP(sess *clientSession, kp *aeadchan.KeyPair, nonce []byt
 		return err
 	}
 	sess.udp = ch
+	sess.udpFrag = frag.New(relayChanTransport{ch: ch}, aeadchan.MaxPlaintext)
 	sess.udpConn = conn
 	go func() {
 		t := time.NewTicker(15 * time.Second)
@@ -722,7 +739,7 @@ func (e *clientUDPEndpoint) ReadPacket(buf []byte, deadline time.Time) (int, err
 
 func (c *Client) udpLoop(sess *clientSession) {
 	defer c.guard()
-	if sess.udp == nil {
+	if sess.udpFrag == nil {
 		return
 	}
 	type key struct {
@@ -732,7 +749,7 @@ func (c *Client) udpLoop(sess *clientSession) {
 	conns := make(map[key]*clientUDPConn)
 	var mu sync.Mutex
 	for {
-		pkt, err := sess.udp.Recv(time.Now().Add(time.Second))
+		pkt, err := sess.udpFrag.Recv(time.Second)
 		if err != nil {
 			if errors.Is(err, netx.ErrTimeout) {
 				select {
@@ -753,12 +770,12 @@ func (c *Client) udpLoop(sess *clientSession) {
 		mu.Lock()
 		uc := conns[k]
 		if uc == nil {
-			t := sess.byTag[tag]
-			if t == nil {
+			route, ok := sess.byTag[tag]
+			if !ok || route.tunnel == nil {
 				mu.Unlock()
 				continue
 			}
-			target := net.JoinHostPort(t.localHost, strconv.Itoa(t.localPort))
+			target := net.JoinHostPort(route.tunnel.localHost, strconv.Itoa(route.localPort))
 			raddr, err := net.ResolveUDPAddr("udp", target)
 			if err != nil {
 				mu.Unlock()
@@ -783,7 +800,7 @@ func (c *Client) udpLoop(sess *clientSession) {
 					binary.BigEndian.PutUint32(out[0:], uc.tag)
 					binary.BigEndian.PutUint32(out[4:], uc.id)
 					copy(out[8:], buf[:n])
-					if err := sess.udp.Send(out); err != nil {
+					if err := sess.udpFrag.Send(out); err != nil {
 						break
 					}
 				}
@@ -796,4 +813,28 @@ func (c *Client) udpLoop(sess *clientSession) {
 		mu.Unlock()
 		_, _ = uc.conn.Write(pkt[8:])
 	}
+}
+
+// udpLocalPort 按端口偏移把外网端口换算成本机端口：
+// 外网端口必须落在 [remoteStart, remoteEnd] 内，且换算结果必须在合法端口范围内。
+func udpLocalPort(remoteStart, remoteEnd, localPort, external int) (int, bool) {
+	if external < remoteStart || external > remoteEnd {
+		return 0, false
+	}
+	port := localPort + (external - remoteStart)
+	if port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+// relayChanTransport 把 aeadchan.Channel 适配为 frag.Transport。
+type relayChanTransport struct {
+	ch *aeadchan.Channel
+}
+
+func (t relayChanTransport) Send(p []byte) error { return t.ch.Send(p) }
+
+func (t relayChanTransport) Recv(timeout time.Duration) ([]byte, error) {
+	return t.ch.Recv(time.Now().Add(timeout))
 }

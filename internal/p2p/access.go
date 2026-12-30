@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"hqip/internal/aeadchan"
+	"hqip/internal/frag"
 	"hqip/internal/link"
 	"hqip/internal/mux"
 	"hqip/internal/nat"
@@ -122,12 +123,14 @@ func ConnectAccess(ctx context.Context, cfg AccessConfig) (*AccessSession, error
 		Candidates: statusCandidates(code.Cand),
 		Message:    "正在尝试直连…",
 		ExpiresAt:  code.EXP,
+		Peers:      []PeerInfo{},
+		PeerCount:  0,
 	}
 	go a.run(ctx, protoName, host, cfg.ListenPort)
 	return a, nil
 }
 
-// Close 停止访问端并释放资源。
+// Close 停止访问端并释放资源；非失败场景下把状态收敛为 stopped（手动停止不再显示成错误）。
 func (a *AccessSession) Close() {
 	a.stopOnce.Do(func() {
 		close(a.stop)
@@ -142,6 +145,20 @@ func (a *AccessSession) Close() {
 			_ = a.mc.Close()
 		}
 		a.mu.Unlock()
+	})
+	a.markStopped()
+}
+
+// markStopped 把会话收敛为已停止（保留已写入的 error 原因，不覆盖真实失败）。
+func (a *AccessSession) markStopped() {
+	a.setStatus(func(st *Status) {
+		if st.Phase == PhaseError {
+			return
+		}
+		st.Phase = PhaseStopped
+		st.Message = "已停止"
+		st.Error = ""
+		st.Receipt = ""
 	})
 }
 
@@ -228,6 +245,11 @@ func (a *AccessSession) run(ctx context.Context, protoName, host string, port in
 	if err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
+		}
+		// 用户主动断开（或上层取消上下文）是正常收敛，不应落成红色 error 状态。
+		if errors.Is(err, ErrStopped) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			a.markStopped()
+			return
 		}
 		a.fail(err)
 		return
@@ -385,7 +407,7 @@ func (a *AccessSession) handshakeTCP(conn net.Conn) (*established, error) {
 	return &established{
 		tc:       tc,
 		mc:       mc,
-		dg:       muxDatagram{m: mc},
+		dg:       frag.New(muxDatagram{m: mc}, aeadchan.MaxPlaintext),
 		path:     "TCP 直连",
 		peerAddr: conn.RemoteAddr().String(),
 		sas:      tlsutil.SAS(a.psk, rm.fp, a.id.Fingerprint),
@@ -690,11 +712,10 @@ func (a *AccessSession) handshakeUDP(uc *net.UDPConn, from *net.UDPAddr, rm *pun
 	return &established{
 		tc:       tc,
 		mc:       mc,
-		dg:       linkDatagram{ch: ch},
+		dg:       frag.New(linkDatagram{ch: ch}, aeadchan.MaxPlaintext),
 		path:     "UDP 打洞",
 		peerAddr: from.String(),
 		sas:      tlsutil.SAS(a.psk, rm.fp, a.id.Fingerprint),
-		udpOwned: true,
 	}, nil
 }
 

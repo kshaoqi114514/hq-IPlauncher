@@ -21,6 +21,7 @@ import (
 
 	"hqip/internal/aeadchan"
 	"hqip/internal/config"
+	"hqip/internal/frag"
 	"hqip/internal/logx"
 	"hqip/internal/netx"
 	"hqip/internal/proto"
@@ -34,6 +35,10 @@ const (
 	maxVisitorUDP     = 512
 	handshakeTimeout  = 10 * time.Second
 	visitorTimeout    = 12 * time.Second
+	// maxVisitorTCP 是服务端同时承载的访客 TCP 连接上限，防止公网端口被慢连接耗尽 goroutine/FD。
+	maxVisitorTCP = 512
+	// visitorIdleTimeout 是访客双向转发链路的空闲超时；任一方向持续有流量会不断续期。
+	visitorIdleTimeout = 10 * time.Minute
 )
 
 // ServerConfig 是中转服务端配置。
@@ -89,6 +94,7 @@ type serverSession struct {
 	tunnels map[string]*tunnelBinding
 
 	udp     *aeadchan.Channel
+	udpFrag *frag.Chan
 	udpAddr atomic.Pointer[net.UDPAddr]
 	udpQ    chan []byte
 
@@ -169,11 +175,12 @@ type Server struct {
 	dln     net.Listener
 	udpSock *net.UDPConn
 
-	stop      chan struct{}
-	stopOnce  sync.Once
-	sem       chan struct{}
-	ready     chan struct{}
-	readyOnce sync.Once
+	stop       chan struct{}
+	stopOnce   sync.Once
+	sem        chan struct{}
+	visitorSem chan struct{}
+	ready      chan struct{}
+	readyOnce  sync.Once
 
 	limitMu    sync.Mutex
 	limits     map[string]*netx.RateLimiter
@@ -239,6 +246,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pending:    make(map[string]*pendingVisitor),
 		stop:       make(chan struct{}),
 		sem:        make(chan struct{}, 64),
+		visitorSem: make(chan struct{}, maxVisitorTCP),
 		ready:      make(chan struct{}),
 		limits:     make(map[string]*netx.RateLimiter),
 		dataLimits: make(map[string]*netx.RateLimiter),
@@ -606,6 +614,7 @@ func (s *Server) handleControl(tc *tls.Conn, hello *message) {
 		return
 	}
 	sess.udp = ch
+	sess.udpFrag = frag.New(relayChanTransport{ch: ch}, aeadchan.MaxPlaintext)
 
 	welcome := &message{
 		Type:        msgWelcome,
@@ -906,6 +915,14 @@ func (s *Server) handleVisitorTCP(pb *portBinding, vc net.Conn) {
 		_ = vc.Close()
 		return
 	}
+	// 全局并发访客上限：满载时直接关闭新连接而不是无限堆积 goroutine。
+	select {
+	case s.visitorSem <- struct{}{}:
+		defer func() { <-s.visitorSem }()
+	default:
+		_ = vc.Close()
+		return
+	}
 	reqID, err := proto.NewID()
 	if err != nil {
 		_ = vc.Close()
@@ -979,7 +996,25 @@ func closeWrite(c net.Conn) {
 	}
 }
 
+// idleConn 在每次读写前刷新截止时间，用于回收长期无流量的访客隧道连接。
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
+func (c idleConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
+	return c.Conn.Write(p)
+}
+
 func (s *Server) pipe(visitor, data net.Conn, tb *tunnelBinding) {
+	visitor = idleConn{Conn: visitor, idle: visitorIdleTimeout}
+	data = idleConn{Conn: data, idle: visitorIdleTimeout}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -1048,7 +1083,7 @@ func (s *Server) udpVisitorLoop(pb *portBinding) {
 			return
 		}
 		sess := pb.tunnel.sess
-		if sess == nil || sess.udp == nil {
+		if sess == nil || sess.udpFrag == nil {
 			continue
 		}
 		id := pb.visitorID(src)
@@ -1056,7 +1091,7 @@ func (s *Server) udpVisitorLoop(pb *portBinding) {
 		binary.BigEndian.PutUint32(pkt[0:], pb.tag)
 		binary.BigEndian.PutUint32(pkt[4:], id)
 		copy(pkt[8:], buf[:n])
-		if err := sess.udp.Send(pkt); err != nil {
+		if err := sess.udpFrag.Send(pkt); err != nil {
 			continue
 		}
 		pb.tunnel.bytesIn.Add(uint64(n))
@@ -1134,10 +1169,10 @@ func (s *Server) udpLoop(conn *net.UDPConn) {
 func (s *Server) udpSessionLoop(sess *serverSession) {
 	defer s.guard()
 	for {
-		if sess.udp == nil {
+		if sess.udpFrag == nil {
 			return
 		}
-		pkt, err := sess.udp.Recv(time.Now().Add(time.Second))
+		pkt, err := sess.udpFrag.Recv(time.Second)
 		if err != nil {
 			if errors.Is(err, netx.ErrTimeout) {
 				select {
@@ -1171,14 +1206,22 @@ func (s *Server) udpSessionLoop(sess *serverSession) {
 	}
 }
 
+// pendingStats 是一条待推送的统计快照：隧道列表必须在持有 s.mu 时快照完成，
+// 发送动作放到锁外，避免持锁做网络 I/O。
+type pendingStats struct {
+	sess  *serverSession
+	stats []TunnelStat
+}
+
+// pushStats 向所有在线客户端推送隧道统计。
+// 关键约束：sess.tunnels 只在持有 s.mu 时被增删（addTunnel / dropTunnels），
+// 因此遍历 sess.tunnels 必须在同一把锁内完成快照，再在锁外发送；
+// 否则客户端重新登记与 3 秒统计 tick 并发时会触发
+// "concurrent map iteration and map write"，Go 运行时直接结束整个进程且无法 recover。
 func (s *Server) pushStats() {
 	s.mu.Lock()
-	sessions := make([]*serverSession, 0, len(s.clients))
+	batch := make([]pendingStats, 0, len(s.clients))
 	for _, sess := range s.clients {
-		sessions = append(sessions, sess)
-	}
-	s.mu.Unlock()
-	for _, sess := range sessions {
 		stats := make([]TunnelStat, 0, len(sess.tunnels))
 		for _, tb := range sess.tunnels {
 			stat := TunnelStat{
@@ -1188,13 +1231,21 @@ func (s *Server) pushStats() {
 				BytesIn:  tb.bytesIn.Load(),
 				BytesOut: tb.bytesOut.Load(),
 			}
+			// tb.ports 在发布到 sess.tunnels 之前已构造完成，此后只读；
+			// 在锁内读取可与同一临界区的写入严格互斥。
 			if len(tb.ports) > 0 {
 				stat.RemoteStart = tb.ports[0].port
 				stat.RemoteEnd = tb.ports[len(tb.ports)-1].port
 			}
 			stats = append(stats, stat)
 		}
-		_ = sess.send(&message{Type: msgStats, Stats: stats})
+		batch = append(batch, pendingStats{sess: sess, stats: stats})
+	}
+	s.mu.Unlock()
+
+	// 锁外逐个发送：slow client 的 10 秒写超时不会阻塞登记/注销路径。
+	for _, item := range batch {
+		_ = item.sess.send(&message{Type: msgStats, Stats: item.stats})
 	}
 }
 

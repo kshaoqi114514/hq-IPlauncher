@@ -854,8 +854,8 @@
       el('p', { class: 'hint', text: '请分别与每台设备的对方核对 6 位校验码，不一致说明连接不可信' })
     );
 
-    // 回执打洞：有新设备直连失败时，把它显示的回执码粘贴到这里提交；
-    // 共享会话存活期间（waiting / connected）始终显示，可连续提交多份。
+    // 回执打洞：启动 P2P 共享后该区域常驻（preparing / waiting / connected 都显示），
+    // 直到关闭 P2P 隧道才隐藏；每提交一份回执即可多接入一台新设备。
     var receiptInput = el('textarea', {
       class: 'input mono',
       id: 'shareReceipt',
@@ -866,17 +866,20 @@
     });
     var receiptBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm', id: 'btnShareReceipt' },
       iconEl('link'), el('span', { text: '提交回执码' }));
+    var receiptHintText = '有新设备直连失败时，把它显示的回执码粘贴到这里并提交；每提交一份即可多接入一台设备。';
+    var receiptHint = el('p', { class: 'hint', text: receiptHintText });
     var receiptBlock = el('div', { class: 'receipt-apply', hidden: true },
       el('span', { class: 'section-label', text: '回执打洞' }),
       el('div', { class: 'field' },
         el('label', { class: 'label', for: 'shareReceipt', text: '访问端回执码' }),
         receiptInput,
-        el('p', { class: 'hint', text: '有新设备直连失败时，把它显示的回执码粘贴到这里并提交；每提交一份即可多接入一台设备。' })
+        receiptHint
       ),
       el('div', { class: 'inline-actions' }, receiptBtn)
     );
 
     var receiptBusy = false;
+    var receiptReady = false;
     var peerSig = '';
 
     receiptInput.addEventListener('input', function () {
@@ -933,11 +936,11 @@
         metaItem('候选地址', candVal)
       ),
       message,
-      peersBlock,
-      receiptBlock
+      peersBlock
     );
 
-    var node = el('div', { class: 'panel' }, form, actions, errorEl.node, result);
+    // 回执输入区独立于结果卡：P2P 共享启动后常驻展示，关闭隧道才隐藏。
+    var node = el('div', { class: 'panel' }, form, actions, errorEl.node, result, receiptBlock);
 
     primary.addEventListener('click', function () {
       var state = store.data;
@@ -987,8 +990,21 @@
             : '—';
         }
 
-        // 回执码输入区：共享会话运行期间始终显示（waiting / connected），可连续提交多份
-        receiptBlock.hidden = !(show && (isWaiting || isConnected));
+        // 回执码输入区常驻规则：P2P 共享启动后（activeMode=p2p-share，含准备阶段）始终显示，
+        // 关闭隧道后隐藏；尚未生成连接码或连接码已过期时禁用提交并给出原因提示。
+        var codeExpired = !!(p2p.expiresAt && Date.now() / 1000 > Number(p2p.expiresAt));
+        receiptReady = show && (isWaiting || isConnected) && !codeExpired;
+        receiptBlock.hidden = !running;
+        receiptBtn.disabled = receiptBusy || !receiptReady;
+        if (receiptReady) {
+          receiptHint.textContent = receiptHintText;
+        } else if (codeExpired) {
+          receiptHint.textContent = '连接码已过期，无法再接入新设备（已连接设备不受影响）。';
+        } else if (show && (isWaiting || isConnected)) {
+          receiptHint.textContent = '当前状态暂不可提交回执码，请稍后重试。';
+        } else {
+          receiptHint.textContent = '正在准备连接码…生成后即可粘贴访问端回执码。';
+        }
 
         // 已连接设备：优先 p2p.peers；旧字段 p2p.sas 回退为 1 台
         var peers = Array.isArray(p2p.peers)
