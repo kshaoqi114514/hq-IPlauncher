@@ -2,10 +2,10 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
-格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+版本号格式为 `大版本.UI版本.小版本`（如 `1.0.002`：1 = 大版本，0 = UI 版本，002 = 小版本）。
 
-## [Unreleased]
+## [1.0.002] - 2026-12-30
 
 ### Added
 
@@ -19,6 +19,19 @@
     建立 RUDP + TLS 隧道，连接路径显示为 `UDP 回执打洞`。
   - 共享端打洞报文的 nonce 改为会话内固定，主动打洞与应答派生的数据报密钥保持一致。
   - 新增协议与集成测试：`TestReceipt*`（proto）、`TestReceiptPunch`（p2p，本地假 STUN）。
+- **共享端一对多（同码多设备，最多 8 台）**：`Status` 新增 `peers` / `peerCount`，
+  多回执按证书指纹去重，在线设备可独立断开，连接码过期不影响已连接设备；
+  `link.Router` 按来源把共享 UDP 端口的数据报分流到对应隧道。前端新增多设备卡片，
+  回执输入区在 P2P 共享启动后常驻（准备阶段/过期禁用并提示，关闭隧道才隐藏）。
+- **UDP 大包分片重组（`internal/frag`）**：单包 ≤ 1299 字节仅加 1 字节头，大包按
+  9 字节头切分（逻辑上限 64 KiB、≤ 64 片、3 秒重组 TTL）；已接入 P2P 共享/访问两端
+  与中转服务端/客户端 UDP 通道，超过 1300 字节的 UDP 数据报不再被静默丢弃。
+- **中转客户端 TOFU 指纹落盘**：首次观察到 64 位十六进制服务端证书指纹时写入
+  `relayServerFP` 固定，已固定后不被覆盖；更换服务端地址时清空重学。
+- **中转访客连接保护**：访客 TCP 并发上限 512（`visitorSem`），10 分钟空闲超时
+  （`idleConn` 每次读写续期）。
+- 新增回归测试：`stats_race_test.go`、`multipeer_test.go`、`udp_large_test.go`、
+  `udp_forward_test.go`、`udp_route_test.go`、`api_fp_test.go`、`frag/frag_test.go`。
 
 ### Fixed
 
@@ -46,6 +59,17 @@
 - **篡改证书指纹的连接码快速失败**：访问端在 TCP / UDP 打洞握手时发现共享端证书指纹
   与连接码里固定的不一致，立即失败并提示“连接码证书指纹与共享端不一致：连接码可能被
   篡改，或对方已重新生成过连接码”，不再继续打洞并进入 `await_receipt` 空等。
+- **中转服务端统计并发崩溃（P0）**：`pushStats` 复制客户端列表后不持 `s.mu` 遍历
+  `sess.tunnels`，客户端重连撞上统计 tick 可触发 `concurrent map iteration and map write`
+  导致整个中转服务端进程退出；现改为持 `s.mu` 完成快照、锁外发送，并新增
+  `stats_race_test.go` 并发回归测试。
+- **共享端/访问端停止状态回弹**：`ShareSession.Stop` 置 `stopped` 并清空连接码 /
+  回执 / peers；`AccessSession.Close` 与手动断开统一为 `stopped`（不再显示红色错误）；
+  `startShare` 准备阶段取消收敛为 `stopped`，不再落成 `error`。
+- **中转端口范围 UDP 隧道端口偏移错误**：新增 `udpLocalPort` 统一换算端口偏移，
+  `byTag` 记录 `{tunnel, localPort}`；`handleOpen` 校验外网端口必须落在
+  `[remoteStart, remoteEnd]` 内（同时修复 P2-6 越界端口问题）。
+- 本次修复清单与逐项验证详见 [docs/CODE-REVIEW-2026-12-30.md](docs/CODE-REVIEW-2026-12-30.md)。
 
 ## [1.0.0] - 2026-12-28
 

@@ -19,7 +19,7 @@ const (
 	// AppName 同时用作配置目录名。
 	AppName = "hq-IPlauncher"
 	// Version 是程序版本号。
-	Version = "1.0.0"
+	Version = "1.0.002"
 	// FileName 是主配置文件。
 	FileName = "config.json"
 	// ServerFileName 是服务端配置文件。
