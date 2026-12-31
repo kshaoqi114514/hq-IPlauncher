@@ -4,7 +4,7 @@
 - 测试驱动的构建：
   - 初测：`dist\hq-IPlauncher.exe`，SHA-256 `B8F6DD091F0492D50A6421B5BF69E406B9420A154A6EBCCAC84AC39508F1D675`（12-28 20:43，9200640 字节）
   - 复测：`dist\hq-IPlauncher.exe`，SHA-256 `681958AD2680C88844FA47851F32FA87AAF2783CAC76C684F5C1E29543BCDA38`（12-29 16:23，9206272 字节）
-- 测试方式：仅通过本地管理 API（`/api/*`）驱动独立实例，**未修改任何项目源码**；测试台在 `C:\Users\zhaep\AppData\Local\Temp\hqip-net-test`（原始记录在 `results\`、`logs\`）
+- 测试方式：仅通过本地管理 API（`/api/*`）驱动独立实例，**未修改任何项目源码**；测试台在 `<TEST_ROOT>`（原始记录在 `results\`、`logs\`）
 - 与另一智能体的分工：对方负责同机多虚拟桌面 / 中转模式；本报告负责「一对多同码 × 不同网络环境」「多对多不同码」「稳定性」三块，沿用其「独立 APPDATA = 独立设备」方案，但使用独立目录、设备名与端口段（mock 28101–28103、访问端 28201–28931），互不干扰
 
 ---
@@ -13,16 +13,16 @@
 
 | 环境 | 载体 | 说明 |
 | --- | --- | --- |
-| 宿主机 | DESKTOP-7FIC5T9 | LAN `192.168.31.182/24`，出口 NAT3 `123.55.102.84`（端口受限），有公网 IPv6 `240e:33d:3a34:3c01::/64` |
-| 虚拟机 | DESKTOP-HVQDFFQ（VMware） | `192.168.23.129/24`（VMnet8 NAT），与宿主机**不同网段**，同一出口 |
-| 模拟·同网段 | 宿主机访问端 + 裁剪码（仅保留 `192.168.31.182` 的 lan 候选） | 实测路径：局域网直连 / IPv6 直连 |
-| 模拟·跨网段（真实） | VM 访问端（完整连接码）→ 宿主机共享端 | 实测路径：局域网直连（对端 `192.168.31.182`，经 VMnet8 跨子网） |
+| 宿主机 | <HOST_PC> | LAN `<HOST_LAN_IP>/24`，出口 NAT3 `<WAN_IP>`（端口受限），有公网 IPv6 `<WAN_IPV6_PREFIX>` |
+| 虚拟机 | <HOST_VM>（VMware） | `<VM_LAN_IP>/24`（VMnet8 NAT），与宿主机**不同网段**，同一出口 |
+| 模拟·同网段 | 宿主机访问端 + 裁剪码（仅保留 `<HOST_LAN_IP>` 的 lan 候选） | 实测路径：局域网直连 / IPv6 直连 |
+| 模拟·跨网段（真实） | VM 访问端（完整连接码）→ 宿主机共享端 | 实测路径：局域网直连（对端 `<HOST_LAN_IP>`，经 VMnet8 跨子网） |
 | 模拟·跨地市 | 宿主机或 VM 访问端 + 裁剪码（**仅保留 `wan` 候选**：TCP 公网 IP:端口 + STUN 实测 UDP 映射，剔除 lan/ipv6） | 直连不可达 → 走 HQ2 回执打洞 |
 
 说明与局限：
 - 「设备码」按 **HQ1 连接码**理解（会话 ID + 一次性 PSK + 证书指纹）；“不同网络环境”只裁剪码里的候选地址列表（模拟该网络只可达哪些地址），**会话身份字段（id/psk/fp）保持原样**。
 - 无法制造真正的跨城市/跨运营商链路，只能做候选可达性 + NAT 行为级模拟。
-- VM 的 Windows 防火墙会拦截未授权入站 UDP（已用独立 UDP 监听器探测验证：host→VM `192.168.23.129:29999` 不通），因此**跨 VM 的 HQ2 回执反向打洞未能验证成功**（同机模拟 HQ2 已验证通过，见 1.3）。
+- VM 的 Windows 防火墙会拦截未授权入站 UDP（已用独立 UDP 监听器探测验证：host→VM `<VM_LAN_IP>:29999` 不通），因此**跨 VM 的 HQ2 回执反向打洞未能验证成功**（同机模拟 HQ2 已验证通过，见 1.3）。
 - mock 服务（`mocktool`）：NETA=28101、NETC=28102、NETE=28103（TCP+UDP 回显，带业务名前缀，用于校验数据未串线）。
 
 ---
@@ -53,7 +53,7 @@
 | 场景 | 结果 |
 | --- | --- |
 | 同机 WAN-only 模拟（跨地市、双方 NAT3） | 直连 9.8s 失败 → `await_receipt`；回执提交共享端后 **0.5s 建立**，路径 `UDP 回执打洞`，双方 SAS `283203`，TCP 3/3、UDP 3/3 ✅ |
-| 跨网段 VM WAN-only 模拟 | VM 生成回执（id 匹配，候选 wan `123.55.102.84:64010` + lan `192.168.23.129:65379`），共享端接受回执（HTTP 200）→ 20s 内**未建立**，双方仍分别 waiting / await_receipt。排查：host→VM 未授权入站 UDP 被 VM 防火墙丢弃（UDP 探测未送达）→ **判定为环境限制，非产品结论** |
+| 跨网段 VM WAN-only 模拟 | VM 生成回执（id 匹配，候选 wan `<WAN_IP>:64010` + lan `<VM_LAN_IP>:65379`），共享端接受回执（HTTP 200）→ 20s 内**未建立**，双方仍分别 waiting / await_receipt。排查：host→VM 未授权入站 UDP 被 VM 防火墙丢弃（UDP 探测未送达）→ **判定为环境限制，非产品结论** |
 
 ### 1.4 测试 1 结论
 
@@ -195,7 +195,7 @@
 
 ## 附：测试台与原始记录
 
-- 测试台根目录：`C:\Users\zhaep\AppData\Local\Temp\hqip-net-test`（常驻未清理：xfer 通道 28500、mock 28101–28103；VM 端 worker + UDP 探测监听）
+- 测试台根目录：`<TEST_ROOT>`（常驻未清理：xfer 通道 28500、mock 28101–28103；VM 端 worker + UDP 探测监听）
 - 初测原始记录：`results\test1a.txt`、`test1b.txt`、`test1c.txt`、`test1d.txt`、`test2a.txt`、`test2b.txt`、`test3b.txt`、`test3c.txt`、`soak.csv`、`soak-summary.txt`、`expiry.txt`、`cycle-stats.txt`、`logs\soak.log`
 - 复测原始记录：`results\fastretest.txt`、`fastretest-summary.txt`、`fastretest-prefix-baseline.txt`、`ft-expiry.txt`
 - 自动化脚本：`fastretest.ps1`（14 项快速回归，约 191 秒）、`ft_expiry.ps1`、`netlib.ps1`、`vmctl.ps1`

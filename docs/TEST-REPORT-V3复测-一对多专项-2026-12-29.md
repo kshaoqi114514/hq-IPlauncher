@@ -2,7 +2,7 @@
 
 - 被测构建：SHA-256 `8C117D7DF6FBB06B54B24FAC3096D4F82C88FD7A1E99222B36DEE696D5AF79E5`（9,209,856 字节，exe 修改时间 2026-12-29 16:42:10）
 - 复测时间：2026-12-29 16:46 — 17:01（UTC+8）
-- 环境：宿主机 DESKTOP-7FIC5T9（LAN 192.168.31.182/24）+ VMware 虚拟机 DESKTOP-HVQDFFQ（192.168.23.129/24，VMnet8 NAT，跨网段）；沿用独立 APPDATA 多设备测试台，环境常驻未清理
+- 环境：宿主机 <HOST_PC>（LAN <HOST_LAN_IP>/24）+ VMware 虚拟机 <HOST_VM>（<VM_LAN_IP>/24，VMnet8 NAT，跨网段）；沿用独立 APPDATA 多设备测试台，环境常驻未清理
 - 前序构建：V1 `B8F6DD09…`（初测，缺陷 1–5 来源）、V2 `681958AD…`（12/14 PASS）。详见 `TEST-REPORT-多设备与网络场景-完整版-2026-12-29.md`
 
 ---
@@ -26,8 +26,8 @@
 
 "不同网络环境"的模拟方法与初测一致（裁剪连接码里的候选列表，不改 id/psk/fp）：
 
-- **同网段**：宿主机访问端 + 只保留 LAN 候选的码（192.168.31.182）；
-- **跨网段**：虚拟机访问端 + 完整码（实测局域网直连到 192.168.31.182）；
+- **同网段**：宿主机访问端 + 只保留 LAN 候选的码（<HOST_LAN_IP>）；
+- **跨网段**：虚拟机访问端 + 完整码（实测局域网直连到 <HOST_LAN_IP>）；
 - **跨地市（WAN-only）**：只保留 WAN 候选的码（TCP 公网 IP:端口 + STUN UDP 映射）。
 
 本轮排查并修复的测试台问题两处：
@@ -111,7 +111,7 @@
 ## 7. 确定与需要进一步验证的
 
 **确定（有实测原始记录）**
-- 本报告所有 PASS/FAIL 均来自宿主机 + VMware 虚拟机上的真实运行数据，原始记录在 `C:\Users\zhaep\AppData\Local\Temp\hqip-net-test\results\`（`fastretest.txt`、`fastretest-summary.txt`、`onetoMany-extra.txt`、`onetoMany-extra-summary.txt`、`r6-standalone.txt`、`ft-expiry.txt`）。
+- 本报告所有 PASS/FAIL 均来自宿主机 + VMware 虚拟机上的真实运行数据，原始记录在 `<TEST_ROOT>\results\`（`fastretest.txt`、`fastretest-summary.txt`、`onetoMany-extra.txt`、`onetoMany-extra-summary.txt`、`r6-standalone.txt`、`ft-expiry.txt`）。
 - V3 构建上：R5（UDP 300/300）、R9a（坏码 error 态）、R9b（篡改 fp 0s 快速失败 + 指纹文案）、R9c 全部由 FAIL/观察 转 PASS；缺陷 1–4 全部验证通过。
 - 一对多同码专项 E1–E4 **4/4 PASS**（跨网段先连后同码被拒 2.1s 且原连不受影响 / 重新生成码旧死新通 / 门控争抢单连接 / 同一共享端依次 3 访客 3 新码）。
 - 稳定性：R6 单跑 121 采样 0 失败（含 30s 空闲、跨网段 VM 隧道）；R7 128/128、200/200、UDP 40/40、200KB×5；R8 0.01s / 0.21s 感知并释放端口；R10 601s 过期 + 端口释放。
@@ -130,7 +130,7 @@
 
 ## 附：本轮测试台与原始记录
 
-- 测试台根目录：`C:\Users\zhaep\AppData\Local\Temp\hqip-net-test`（常驻未清理）
+- 测试台根目录：`<TEST_ROOT>`（常驻未清理）
 - V3 原始记录：`results\fastretest.txt`、`fastretest-summary.txt`、`onetoMany-extra.txt`、`onetoMany-extra-summary.txt`、`r6-standalone.txt`、`ft-expiry.txt`
 - 脚本：`fastretest.ps1`（15 项主回归）、`onetoMany_extra.ps1`（E1–E4 一对多专项，已加写重试）、`r6_only.ps1`（R6 单跑）、`ft_expiry.ps1`、`netlib.ps1`、`vmctl.ps1`（已修序号竞态重试）、`soak.ps1`、`expiry.ps1`、初测 `test1a~3c.ps1`
 - 历史构建记录（V1/V2）沿用既有的 `TEST-REPORT-多设备网络场景-2026-12-29.md` 与 `TEST-REPORT-多设备与网络场景-完整版-2026-12-29.md`
