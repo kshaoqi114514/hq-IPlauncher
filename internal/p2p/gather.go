@@ -3,17 +3,17 @@ package p2p
 import (
 	"context"
 	"errors"
-	"net"
-	"net/netip"
-	"strconv"
-	"time"
-
 	"hqip/internal/config"
 	"hqip/internal/nat"
 	"hqip/internal/natpmp"
 	"hqip/internal/proto"
 	"hqip/internal/stun"
 	"hqip/internal/upnp"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // gathered 是一次共享端准备阶段的全部网络资源。
@@ -84,68 +84,160 @@ type mapping struct {
 	cleanup func()
 }
 
+// defaultSTUN 返回内置公共 STUN 列表的副本（统一由 config.DefaultSTUN 提供）。
+func defaultSTUN() []string { return config.DefaultSTUN() }
+
 func tryPortMap(ctx context.Context, tcpPort, udpPort int) *mapping {
-	m := &mapping{tcpPort: tcpPort, udpPort: udpPort, cleanup: func() {}}
-	var up *upnp.Client
+	m := &mapping{cleanup: func() {}}
+	tcpMapped, udpMapped := false, false
+	var upnpCleanup func()
+	extIP := ""
+
 	dctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	up, err := upnp.Discover(dctx, 2500*time.Millisecond)
 	cancel()
 	if err == nil {
-		extIP, ipErr := up.ExternalIP(ctx)
-		if ipErr == nil {
-			m.extIP = extIP
+		if ip, ipErr := up.ExternalIP(ctx); ipErr == nil {
+			extIP = ip
 		}
-		okTCP := up.AddMapping(ctx, "tcp", tcpPort, tcpPort, "hq-IPlauncher", 0) == nil
-		okUDP := up.AddMapping(ctx, "udp", udpPort, udpPort, "hq-IPlauncher", 0) == nil
-		if okTCP || okUDP {
-			m.cleanup = func() {
-				if okTCP {
+		upTCP := up.AddMapping(ctx, "tcp", tcpPort, tcpPort, "hq-IPlauncher", 0) == nil
+		upUDP := up.AddMapping(ctx, "udp", udpPort, udpPort, "hq-IPlauncher", 0) == nil
+		if upTCP {
+			tcpMapped = true
+			m.tcpPort = tcpPort
+		}
+		if upUDP {
+			udpMapped = true
+			m.udpPort = udpPort
+		}
+		if upTCP || upUDP {
+			upnpCleanup = func() {
+				if upTCP {
 					_ = up.DeleteMapping(context.Background(), "tcp", tcpPort)
 				}
-				if okUDP {
+				if upUDP {
 					_ = up.DeleteMapping(context.Background(), "udp", udpPort)
 				}
 			}
-			if !okTCP {
-				m.tcpPort = 0
-			}
-			if !okUDP {
-				m.udpPort = 0
-			}
-			return m
 		}
 	}
-	// NAT-PMP 回退：网关地址取自 UPnP 发现结果。
-	gateway := ""
-	if up != nil {
-		gateway = up.Gateway()
+
+	// UPnP 未成功（或只映射了其中一种协议）时尝试 NAT-PMP：
+	// 网关候选 = UPnP 发现到的网关 + 按本机 IPv4 推测的常见网关地址，
+	// 不再让 NAT-PMP 回退完全依赖 UPnP 发现成功。
+	if !(tcpMapped && udpMapped) {
+		var gws []string
+		seen := map[string]bool{}
+		addGW := func(gw string) {
+			gw = strings.TrimSpace(gw)
+			if gw == "" || seen[gw] {
+				return
+			}
+			seen[gw] = true
+			gws = append(gws, gw)
+		}
+		if up != nil {
+			addGW(up.Gateway())
+		}
+		for _, gw := range guessGateways() {
+			addGW(gw)
+		}
+		// 并发探测候选网关上是否运行 NAT-PMP（地址查询均无响应即视为不支持，避免逐个等超时）。
+		type probe struct {
+			gw string
+			ip net.IP
+		}
+		probeCh := make(chan probe, len(gws))
+		for _, gw := range gws {
+			go func(gw string) {
+				np := natpmp.New(gw, 450*time.Millisecond)
+				if ip, err := np.ExternalAddr(ctx); err == nil && ip != nil {
+					probeCh <- probe{gw: gw, ip: ip}
+					return
+				}
+				probeCh <- probe{gw: gw}
+			}(gw)
+		}
+		chosen := ""
+		for i := 0; i < len(gws); i++ {
+			pr := <-probeCh
+			if chosen == "" && pr.ip != nil {
+				chosen = pr.gw
+				if extIP == "" {
+					extIP = pr.ip.String()
+				}
+			}
+		}
+		if chosen != "" && ctx.Err() == nil {
+			np := natpmp.New(chosen, time.Second)
+			if !tcpMapped {
+				if p, err := np.Map(ctx, "tcp", tcpPort, tcpPort, time.Hour); err == nil {
+					tcpMapped = true
+					m.tcpPort = p
+				}
+			}
+			if !udpMapped {
+				if p, err := np.Map(ctx, "udp", udpPort, udpPort, time.Hour); err == nil {
+					udpMapped = true
+					m.udpPort = p
+				}
+			}
+		}
 	}
-	if gateway == "" {
-		return m
+
+	m.extIP = extIP
+	if !tcpMapped {
+		m.tcpPort = 0
 	}
-	np := natpmp.New(gateway, 1500*time.Millisecond)
-	if ip, err := np.ExternalAddr(ctx); err == nil && ip != nil {
-		m.extIP = ip.String()
+	if !udpMapped {
+		m.udpPort = 0
 	}
-	okTCP, okUDP := false, false
-	if p, err := np.Map(ctx, "tcp", tcpPort, tcpPort, time.Hour); err == nil {
-		m.tcpPort, okTCP = p, true
-	}
-	if p, err := np.Map(ctx, "udp", udpPort, udpPort, time.Hour); err == nil {
-		m.udpPort, okUDP = p, true
-	}
-	if okTCP || okUDP {
+	if tcpMapped || udpMapped {
+		upClean := upnpCleanup
 		m.cleanup = func() {
+			if upClean != nil {
+				upClean()
+			}
 			// NAT-PMP 映射会自然过期，无需显式删除。
-		}
-		if !okTCP {
-			m.tcpPort = 0
-		}
-		if !okUDP {
-			m.udpPort = 0
 		}
 	}
 	return m
+}
+
+// guessGateways 依据本机非回环 IPv4 推测常见家庭网关地址（同网段 .1 / .254）。
+func guessGateways() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipnet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			var out []string
+			for _, last := range []byte{1, 254} {
+				gw := net.IPv4(v4[0], v4[1], v4[2], last)
+				if !gw.Equal(v4) {
+					out = append(out, gw.String())
+				}
+			}
+			return out
+		}
+	}
+	return nil
 }
 
 // gather 创建监听套接字、探测 NAT 并生成候选地址列表。
@@ -244,6 +336,3 @@ func statusCandidates(list []proto.Candidate) []string {
 	}
 	return out
 }
-
-// defaultSTUN 返回内置的公共 STUN 列表。
-func defaultSTUN() []string { return config.Default().STUN }

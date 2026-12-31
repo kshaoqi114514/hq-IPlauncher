@@ -2,6 +2,7 @@ package tlsutil
 
 import (
 	"crypto/tls"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -52,8 +53,13 @@ func TestPinMismatchRejected(t *testing.T) {
 	}()
 	tc := tls.Client(cb, ClientConfig(b, wrong.Fingerprint, nil))
 	_ = tc.SetDeadline(time.Now().Add(3 * time.Second))
-	if err := tc.Handshake(); err == nil {
+	err := tc.Handshake()
+	if err == nil {
 		t.Fatal("expected pin mismatch error")
+	}
+	// 指纹不匹配必须能以哨兵错误识别，不依赖错误文案。
+	if !errors.Is(err, ErrPinMismatch) {
+		t.Fatalf("expected ErrPinMismatch, got %v", err)
 	}
 }
 

@@ -5,27 +5,39 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hqip/internal/proto"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
-
-	"hqip/internal/proto"
 )
 
 const (
 	// AppName 同时用作配置目录名。
 	AppName = "hq-IPlauncher"
 	// Version 是程序版本号。
-	Version = "1.0.002"
+	Version = "1.0.2"
 	// FileName 是主配置文件。
 	FileName = "config.json"
 	// ServerFileName 是服务端配置文件。
 	ServerFileName = "server.json"
 	// MaxConfigSize 限制配置文件大小，避免恶意文件导致内存问题。
 	MaxConfigSize = 1 << 20
+)
+
+// 中转服务端运行限制默认值（同时作为 config.json 缺省值与 relay 包的兜底默认）。
+const (
+	DefaultMaxClients          = 16
+	DefaultMaxPortsPerTunnel   = 64
+	DefaultMaxVisitorUDP       = 512
+	DefaultMaxVisitorTCP       = 512
+	DefaultHandshakeTimeoutSec = 10
+	DefaultVisitorTimeoutSec   = 12
+	DefaultVisitorIdleSec      = 600
+	DefaultUDPPacketsPerSec    = 4096
+	DefaultUDPBurst            = 1024
 )
 
 // Tunnel 描述一条隧道配置。P2P 模式只使用本机端口字段，中转模式使用内网/外网两组端口。
@@ -53,6 +65,10 @@ type ServerSettings struct {
 	PortEnd     int    `json:"portEnd"`
 	TokenHash   string `json:"tokenHash,omitempty"`
 	TokenSalt   string `json:"tokenSalt,omitempty"`
+
+	// ServerLimits 是运行限制（9 项，见 limits.go）；匿名嵌入使 JSON 字段平铺，
+	// 对外保持 config.json 的原有扁平结构。
+	ServerLimits
 }
 
 // Config 是完整配置。敏感字段（令牌）不写入日志。
@@ -123,39 +139,37 @@ func Path() (string, error) {
 	return filepath.Join(dir, FileName), nil
 }
 
-// LogPath 返回日志文件路径。
-func LogPath() (string, error) {
-	dir, err := Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "app.log"), nil
+// defaultSTUN 是内置公共 STUN 服务器列表，Default 与各模块缺省值统一从这里取副本。
+var defaultSTUN = []string{
+	"stun.cloudflare.com:3478",
+	"stun.l.google.com:19302",
+	"stun1.l.google.com:19302",
+	"stun.miwifi.com:3478",
 }
+
+// DefaultSTUN 返回内置公共 STUN 列表的副本，调用方可自由修改而不会污染全局。
+func DefaultSTUN() []string { return append([]string(nil), defaultSTUN...) }
 
 // Default 返回带示例隧道的默认配置。
 func Default() *Config {
 	c := &Config{
-		Version: 1,
-		Theme:   "dark",
-		Accent:  "indigo",
-		Mode:    "p2p",
-		P2PRole: "share",
-		STUN: []string{
-			"stun.cloudflare.com:3478",
-			"stun.l.google.com:19302",
-			"stun1.l.google.com:19302",
-			"stun.miwifi.com:3478",
-		},
+		Version:          1,
+		Theme:            "dark",
+		Accent:           "indigo",
+		Mode:             "p2p",
+		P2PRole:          "share",
+		STUN:             DefaultSTUN(),
 		ShareHost:        "127.0.0.1",
 		SharePort:        25565,
 		AccessListenPort: 25565,
 		RelayControlPort: 7000,
 		Server: ServerSettings{
-			ListenHost:  "0.0.0.0",
-			ControlPort: 7000,
-			DataPort:    7002,
-			PortStart:   25565,
-			PortEnd:     25565,
+			ListenHost:   "0.0.0.0",
+			ControlPort:  7000,
+			DataPort:     7002,
+			PortStart:    25565,
+			PortEnd:      25565,
+			ServerLimits: DefaultServerLimits(),
 		},
 		Tunnels: []Tunnel{{
 			ID:          "sample-tunnel",
@@ -172,19 +186,6 @@ func Default() *Config {
 		}},
 	}
 	return c
-}
-
-// Load 读取主配置；文件不存在时返回默认配置（不落盘）。
-func Load() (*Config, error) {
-	p, err := Path()
-	if err != nil {
-		return nil, err
-	}
-	c, err := LoadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return Default(), nil
-	}
-	return c, err
 }
 
 // LoadOrCreate 读取主配置，文件不存在时创建默认配置。
@@ -313,7 +314,8 @@ func (c *Config) normalize() {
 }
 
 func (s *ServerSettings) normalize() {
-	if s.ListenHost == "" {
+	s.ListenHost = strings.TrimSpace(s.ListenHost)
+	if s.ListenHost == "" || !proto.ValidHost(s.ListenHost) {
 		s.ListenHost = "0.0.0.0"
 	}
 	if s.ControlPort < 100 || s.ControlPort > 65535 {
@@ -340,6 +342,22 @@ func (s *ServerSettings) normalize() {
 	if len(s.TokenHash) > 128 || len(s.TokenSalt) > 128 {
 		s.TokenHash, s.TokenSalt = "", ""
 	}
+	// 运行限制：0/负数回落默认值，其余收敛到安全区间（规则集中在 limits.go）。
+	s.ServerLimits = s.ServerLimits.Normalize()
+}
+
+// clampRange 将 v 收敛到 [lo, hi]；v <= 0 时返回默认值 def。
+func clampRange(v, def, lo, hi int) int {
+	if v <= 0 {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // Normalize 校验并补全隧道字段，返回错误表示该隧道不可用。
@@ -372,8 +390,13 @@ func (t *Tunnel) Normalize() error {
 		}
 		t.Port = t.PortStart
 	}
-	if !proto.ValidHost(t.LocalHost) {
+	// 本机地址留空时回填回环地址；填写了非法地址必须明确报错，
+	// 不能静默改写成 127.0.0.1（否则用户会把错误地址当成生效配置）。
+	t.LocalHost = strings.TrimSpace(t.LocalHost)
+	if t.LocalHost == "" {
 		t.LocalHost = "127.0.0.1"
+	} else if !proto.ValidHost(t.LocalHost) {
+		return errors.New("本机地址不合法")
 	}
 	if t.RemoteStart == 0 {
 		t.RemoteStart = t.PortStart
@@ -396,6 +419,10 @@ func (t *Tunnel) Normalize() error {
 	}
 	if len(t.ID) > 32 {
 		return errors.New("隧道 ID 过长")
+	}
+	// ID 仅允许安全字符，避免任意文本写入配置与界面（生成器使用 Base64URL 字符集）。
+	if !proto.ValidTunnelID(t.ID) {
+		return errors.New("隧道 ID 只能包含字母、数字、连字符与下划线")
 	}
 	return nil
 }

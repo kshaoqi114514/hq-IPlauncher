@@ -9,11 +9,14 @@ const (
 	msgRegister   = "register"
 	msgRegistered = "registered"
 	msgOpen       = "open"
-	msgDataHello  = "datahello"
-	msgStats      = "stats"
-	msgPing       = "ping"
-	msgPong       = "pong"
-	msgError      = "error"
+	// msgOpenFail 由客户端回报“这次 open 无法完成”（本地服务拨号失败等），
+	// 服务端据此立即结束等待，不再白等 12 秒超时。
+	msgOpenFail  = "openfail"
+	msgDataHello = "datahello"
+	msgStats     = "stats"
+	msgPing      = "ping"
+	msgPong      = "pong"
+	msgError     = "error"
 )
 
 // 协议版本。

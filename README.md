@@ -12,7 +12,7 @@
   <code>Windows · Linux</code>
 </p>
 
-> 当前版本 **1.0.002**（2026-12-30）。版本号格式：`大版本.UI版本.小版本`（1 = 大版本，0 = UI 版本，002 = 小版本）。项目只使用 Go 标准库：`go.mod` 仅包含 `module hqip`
+> 当前版本 **1.0.2**（2026-12-31）。版本号格式：`大版本.UI版本.小版本`（1 = 大版本，0 = UI 版本，2 = 小版本）。项目只使用 Go 标准库：`go.mod` 仅包含 `module hqip`
 > 与 `go 1.24`，没有第三方依赖。Windows 为单文件 exe，Linux 为无界面单文件服务端。
 > 本文档只描述已经实现并自测过的能力，不承诺「100% 打洞成功」。
 
@@ -348,6 +348,43 @@ Windows 上文件权限依赖用户目录 ACL 隔离；Linux 上目录为 `0700`
 - 日志同时写入 `app.log`，单文件超过 2 MiB 轮转。
 - 日志会对 `token`、`psk`、`password`、`secret`、`authorization` 等字段脱敏。
 - 服务端每 30 秒输出在线客户端与隧道统计。
+
+### 7.9 本地管理 API
+
+桌面端启动后在 `127.0.0.1` 的随机端口提供本地管理接口（仅回环可达，Host 校验 + CSP）。
+所有 `/api/` 响应均为 JSON；非 `GET` 请求必须带请求头 `X-HQ-Token`（值取自
+`GET /api/state` 的 `csrf` 字段），跨源 `Origin` 会被拒绝。完整状态见 `GET /api/state`。
+
+中转运行限制与历史趋势接口（供界面、脚本与后续设置项复用）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/relay/limits` | 返回 `limits`（配置值）、`effective`（运行中服务端实际生效值，未运行为 `null`）、`defaults`（默认值）、`specs`（9 项限制的 `key/label/unit/default/min/max` 元数据）、`running`、`restartRequired` |
+| `POST /api/relay/limits` | 增量更新：请求体为任意子集的限制字段（如 `{"maxClients":32,"visitorIdleSec":120}`），键名未知或超出 `[min,max]` 返回 400；立即持久化到 `config.json`。运行中修改会在下次启动生效，响应的 `restartRequired` 为 `true` |
+| `DELETE /api/relay/limits` | 恢复全部默认值并持久化 |
+| `GET /api/relay/history?limit=N` | 返回中转服务端/客户端历史采样：`intervalSeconds`（3）、`maxPoints`（60）、`server`、`client`（`time/conns/clients/bytesIn/bytesOut`，升序）；`limit` 可选，取最近 N 点（1–60） |
+
+示例：
+
+```bash
+# 取得 CSRF 令牌与当前限制
+curl -s http://127.0.0.1:<端口>/api/state | jq -r '.csrf'
+curl -s http://127.0.0.1:<端口>/api/relay/limits | jq
+
+# 调整两项限制（需要带 X-HQ-Token）
+curl -s -X POST http://127.0.0.1:<端口>/api/relay/limits \
+  -H "X-HQ-Token: <csrf>" -H "Content-Type: application/json" \
+  -d '{"maxClients":32,"visitorIdleSec":1800}'
+
+# 恢复默认
+curl -s -X DELETE http://127.0.0.1:<端口>/api/relay/limits -H "X-HQ-Token: <csrf>"
+
+# 查询最近 10 个历史采样点
+curl -s 'http://127.0.0.1:<端口>/api/relay/history?limit=10'
+```
+
+新增限制项时只需在 `internal/config/limits.go` 的 `ServerLimits` 与 `serverLimitSpecs`
+中同时增加字段，接口的读写、校验、默认值与元数据会自动生效。
 
 ## 8. 服务端部署
 
@@ -752,6 +789,17 @@ P2P 成功率按第 11 节口径统计，不把对称 NAT / UDP 被封的场景�
 - 端口池允许 `100-65535`，但绑定 `1023` 以下端口需要额外权限。
 - 界面由系统浏览器承载，关闭标签页不会退出程序（请使用界面底部的「退出」按钮）。
 - 没有自动更新、自动 HTTPS、开机自启（可用系统计划任务实现）。
+- 默认运行限制：
+  - **可在 `config.json` 的 `server` 节点、桌面端 `POST /api/relay/limits` 或服务端命令行覆盖**：
+    `maxClients`（16）、`maxPortsPerTunnel`（64）、`maxVisitorUDP`（512）、`maxVisitorTCP`（512）、
+    `handshakeTimeoutSec`（10）、`visitorTimeoutSec`（12）、`visitorIdleSec`（600）、
+    `udpPacketsPerSec`（4096）、`udpBurst`（1024）。越界值会自动收敛到安全范围。
+  - 无界面服务端也可用命令行覆盖：`-max-clients`、`-max-ports-per-tunnel`、`-max-visitor-udp`、
+    `-max-visitor-tcp`、`-handshake-timeout`、`-visitor-timeout`、`-visitor-idle`、`-udp-rate`、`-udp-burst`。
+  - 中转服务端/客户端面板展示**近 3 分钟连接数与吞吐趋势**（每 3 秒采样一次，保留 60 点，
+    对应 `relayServer.history` / `relayClient.history`）。
+  - P2P 侧仍为内置默认：单连接码最多 8 台设备；回执按证书指纹去重且每台设备仅接受一次；
+    UDP 逻辑单包上限 64 KiB（超过按分片重组，重组 TTL 3 秒）；mux 单帧写超时 10 秒。
 
 ## 16. 鸣谢
 

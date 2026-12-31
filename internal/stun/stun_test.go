@@ -29,7 +29,7 @@ func TestParseXorMapped(t *testing.T) {
 		attr[8+i] = ip[i] ^ cookie[i]
 	}
 	msg := append(b, attr...)
-	got, err := ParseResponse(msg)
+	got, err := parseMapped(msg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestParseRejectsMalformed(t *testing.T) {
 		}(),
 	}
 	for i, c := range cases {
-		if _, err := ParseResponse(c); err == nil {
+		if _, err := parseMapped(c); err == nil {
 			t.Fatalf("case %d should fail", i)
 		}
 	}
@@ -84,6 +84,6 @@ func FuzzParseResponse(f *testing.F) {
 	f.Add(make([]byte, 20))
 	f.Add(valid[:25])
 	f.Fuzz(func(t *testing.T, b []byte) {
-		_, _ = ParseResponse(b)
+		_, _ = parseMapped(b)
 	})
 }

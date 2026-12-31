@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"hqip/internal/netx"
 	"io"
 	"math"
 	"net"
@@ -13,8 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"hqip/internal/netx"
 )
 
 // Role 决定握手角色。
@@ -267,13 +266,8 @@ func (s *Session) handle(h header, payload []byte) {
 			s.mu.Unlock()
 		}
 		s.flush()
-	case pktFIN, pktRST:
+	case pktFIN:
 		s.shutdown(io.EOF)
-	case pktPING:
-		s.mu.Lock()
-		win := s.recvWindowLocked()
-		s.mu.Unlock()
-		_ = s.ep.SendPacket(encodePacket(pktACK, 0, 0, 0, win, nil))
 	}
 }
 

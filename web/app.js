@@ -54,9 +54,12 @@
     roleSig: '',
     logsOpen: false,
     refreshing: false,
+    refreshPromise: null,
     netError: '',
+    netFails: 0,
+    pollStopped: false,
+    panels: null,
     pending: { theme: '', accent: '' },
-    modalApi: null,
     lastFocused: null,
     logBusy: false
   };
@@ -166,22 +169,30 @@
   }
 
   function refresh() {
-    if (store.refreshing) return Promise.resolve();
+    // 并发调用方（1 秒轮询与 runPrimary 操作后的刷新）复用同一个在途请求：
+    // 旧实现直接返回 Promise.resolve()，会让操作成功后的状态回填拿到旧快照。
+    if (store.refreshing && store.refreshPromise) return store.refreshPromise;
     store.refreshing = true;
-    return apiGet('/api/state').then(function (data) {
+    store.refreshPromise = apiGet('/api/state').then(function (data) {
       store.data = data || {};
       store.csrf = store.data.csrf || store.csrf;
       store.netError = '';
+      store.netFails = 0;
       hideConsoleHint();
+      removeOfflineOverlay();
       applyServerPrefs(store.data);
       render();
     }).catch(function (err) {
+      store.netFails = (store.netFails || 0) + 1;
       store.netError = (err && err.message) ? err.message : '无法连接本地服务';
-      showConsoleHint('GET /api/state · ' + store.netError);
+      showConsoleHint('无法连接本地服务，请确认 hq-IPlauncher 仍在运行；如已退出请重新启动程序', store.netError);
       renderStatus(store.data);
+      if (store.netFails >= 3) showOfflineOverlay();
     }).then(function () {
       store.refreshing = false;
+      store.refreshPromise = null;
     });
+    return store.refreshPromise;
   }
 
   /* -------------------------------------------------------
@@ -225,7 +236,7 @@
     if (!box) return;
     var kind = type === 'error' ? 'error' : (type === 'info' ? 'info' : 'success');
     var iconName = kind === 'error' ? 'alert' : (kind === 'info' ? 'info' : 'check');
-    var node = el('div', { class: 'toast toast-' + kind },
+    var node = el('div', { class: 'toast toast-' + kind, role: kind === 'error' ? 'alert' : 'status' },
       el('span', { class: 'toast-ico' }, iconEl(iconName)),
       el('span', { class: 'toast-text', text: String(message == null ? '' : message) })
     );
@@ -441,7 +452,9 @@
     function set(v) {
       value = v;
       buttons.forEach(function (btn) {
-        btn.setAttribute('aria-checked', btn.dataset.value === v ? 'true' : 'false');
+        var checked = btn.dataset.value === v;
+        btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+        btn.tabIndex = checked ? 0 : -1;
       });
     }
 
@@ -461,6 +474,27 @@
       buttons.push(btn);
       wrap.appendChild(btn);
     });
+    // 方向键在选项间移动并选中（radiogroup 键盘可达性）。
+    wrap.addEventListener('keydown', function (event) {
+      var step = 0;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') step = 1;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') step = -1;
+      if (!step || !buttons.length) return;
+      event.preventDefault();
+      var current = buttons.indexOf(document.activeElement);
+      if (current < 0) current = buttons.findIndex(function (b) { return b.dataset.value === value; });
+      var n = buttons.length;
+      for (var i = 1; i <= n; i++) {
+        var idx = ((current + step * i) % n + n) % n;
+        var b = buttons[idx];
+        if (b && !b.disabled) {
+          b.focus();
+          set(b.dataset.value);
+          if (opts.onChange) opts.onChange(b.dataset.value);
+          break;
+        }
+      }
+    });
     set(opts.value);
 
     return {
@@ -476,6 +510,104 @@
       el('span', { class: 'meta-k', text: key }),
       valueEl
     );
+  }
+
+  /* -------------------------------------------------------
+     历史趋势（连接数 / 吞吐）
+     ------------------------------------------------------- */
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    }
+    return node;
+  }
+
+  // sparklineSvg 根据数值序列生成无依赖的内联 SVG 折线 + 面积图。
+  function sparklineSvg(values, label) {
+    var W = 240, H = 40, P = 3;
+    var max = Math.max.apply(null, values.concat([1]));
+    var min = Math.min.apply(null, values);
+    var span = max - min || 1;
+    var step = values.length > 1 ? (W - P * 2) / (values.length - 1) : 0;
+    var pts = values.map(function (v, i) {
+      var x = P + step * i;
+      var y = H - P - ((v - min) / span) * (H - P * 2);
+      return x.toFixed(1) + ' ' + y.toFixed(1);
+    });
+    var line = 'M' + pts[0] + pts.slice(1).map(function (p) { return ' L' + p; }).join('');
+    var area = line + ' L' + (W - P).toFixed(1) + ' ' + (H - P) + ' L' + P + ' ' + (H - P) + ' Z';
+    var svg = svgEl('svg', {
+      class: 'sparkline', viewBox: '0 0 ' + W + ' ' + H,
+      preserveAspectRatio: 'none', role: 'img', 'aria-label': label || '趋势图'
+    });
+    svg.appendChild(svgEl('path', { class: 'spark-area', d: area }));
+    svg.appendChild(svgEl('path', { class: 'spark-line', d: line }));
+    return svg;
+  }
+
+  // renderHistory 将 /api/state 中的 history 采样渲染为近 3 分钟趋势：
+  // 连接数折线 + 吞吐速率折线（累计字节差分/时间差）。数据不足两点时隐藏，
+  // 采样签名未变化时不重建 DOM（1 秒轮询下避免无谓重绘）。
+  function renderHistory(block, points) {
+    var list = Array.isArray(points) ? points.filter(function (p) {
+      return p && typeof p === 'object' && isFinite(Number(p.time));
+    }) : [];
+    if (list.length < 2) {
+      block.hidden = true;
+      return;
+    }
+    var sig = JSON.stringify(list);
+    if (block.dataset.sig === sig) {
+      block.hidden = false;
+      return;
+    }
+    block.dataset.sig = sig;
+    var conns = [];
+    var rates = [];
+    var peakConns = 0;
+    var peakRate = 0;
+    var lastClients = 0;
+    for (var i = 0; i < list.length; i++) {
+      var cur = list[i];
+      var c = Number(cur.conns) || 0;
+      conns.push(c);
+      if (c > peakConns) peakConns = c;
+      lastClients = Number(cur.clients) || 0;
+      if (i === 0) {
+        rates.push(0);
+        continue;
+      }
+      var prev = list[i - 1];
+      var dt = Math.max(1, (Number(cur.time) || 0) - (Number(prev.time) || 0));
+      var totalCur = (Number(cur.bytesIn) || 0) + (Number(cur.bytesOut) || 0);
+      var totalPrev = (Number(prev.bytesIn) || 0) + (Number(prev.bytesOut) || 0);
+      var rate = totalCur >= totalPrev ? (totalCur - totalPrev) / dt : 0;
+      rates.push(rate);
+      if (rate > peakRate) peakRate = rate;
+    }
+    var nowConns = conns[conns.length - 1];
+    var nowRate = rates[rates.length - 1];
+
+    function row(label, summary, values) {
+      return el('div', { class: 'history-row' },
+        el('div', { class: 'history-head' },
+          el('span', { class: 'history-k', text: label }),
+          el('span', { class: 'history-v', text: summary })
+        ),
+        sparklineSvg(values, label + ' 近 3 分钟趋势')
+      );
+    }
+    var connsSummary = (lastClients ? '在线客户端 ' + lastClients + ' · ' : '') +
+      '当前 ' + nowConns + ' · 峰值 ' + peakConns;
+    block.replaceChildren(
+      el('span', { class: 'section-label', text: '近 3 分钟趋势' }),
+      row('连接数', connsSummary, conns),
+      row('吞吐速率', '当前 ' + formatBytes(nowRate) + '/s · 峰值 ' + formatBytes(peakRate) + '/s', rates)
+    );
+    block.hidden = false;
   }
 
   // natTone 根据 NAT 类型给出语义色调：NAT4 对称 → 危险，NAT3 端口受限 → 警告
@@ -557,6 +689,25 @@
     }
   }
 
+  // runSaveAction 统一弹窗保存按钮流程：loading → 执行 → 恢复图标与文案；
+  // 成功走 onDone，失败统一 toast（替换原先两处手写的重复恢复序列）。
+  function runSaveAction(btn, iconName, label, action, onDone) {
+    if (btn.dataset.loading === '1') return;
+    setBtnLoading(btn, true);
+    Promise.resolve()
+      .then(action)
+      .then(function (res) {
+        setBtnLoading(btn, false);
+        btn.replaceChildren(iconEl(iconName), el('span', { text: label }));
+        if (onDone) onDone(res);
+      })
+      .catch(function (err) {
+        setBtnLoading(btn, false);
+        btn.replaceChildren(iconEl(iconName), el('span', { text: label }));
+        toast((err && err.message) ? err.message : '保存失败，请稍后重试', 'error');
+      });
+  }
+
   function runPrimary(btn, okText, action) {
     if (btn.dataset.loading === '1') return Promise.resolve();
     setBtnLoading(btn, true);
@@ -598,9 +749,11 @@
   function computeStatus(s) {
     if (store.netError) return 'error';
     if (!s) return 'idle';
+    // 失败后后端会清空 activeMode 并保留 error 文案，错误态必须先于 active 判断，
+    // 否则顶栏“出错”状态永远不可达。
+    if (errorOf(s)) return 'error';
     var active = s.activeMode || '';
     if (!active) return s.busy ? 'connecting' : 'idle';
-    if (errorOf(s)) return 'error';
     var p2p = s.p2p || {};
     var rc = s.relayClient || {};
     if (active === 'p2p-access' && p2p.phase === 'connecting') return 'connecting';
@@ -718,6 +871,13 @@
     var path = s.configPath || '获取中…';
     if (pathBtn.textContent !== path) pathBtn.textContent = path;
     pathBtn.title = path + '（点击复制）';
+    // 版本号唯一来源是后端 /api/state 的 version（config.Version），
+    // 静态 HTML 只留占位节点，避免两处硬编码版本号漂移。
+    var verEl = $id('appVersion');
+    if (verEl && s.version) {
+      var verText = 'v' + s.version;
+      if (verEl.textContent !== verText) verEl.textContent = verText;
+    }
   }
 
   function tickCountdown(s) {
@@ -755,12 +915,18 @@
   function ensurePanel(s) {
     var key = (s.mode === 'relay' ? 'relay' : 'p2p') + ':' + currentRole(s);
     if (store.panel && store.panel.key === key) return;
-    var built;
-    if (key === 'p2p:share') built = buildSharePanel(s);
-    else if (key === 'p2p:access') built = buildAccessPanel(s);
-    else if (key === 'relay:server') built = buildRelayServerPanel(s);
-    else built = buildRelayClientPanel(s);
-    built.key = key;
+    // 面板按 key 缓存实例：切换模式/角色只替换挂载节点、不销毁重建，
+    // 未提交的表单草稿与焦点上下文得以保留；动态数据由各组 update(state) 刷新。
+    if (!store.panels) store.panels = {};
+    var built = store.panels[key];
+    if (!built) {
+      if (key === 'p2p:share') built = buildSharePanel(s);
+      else if (key === 'p2p:access') built = buildAccessPanel(s);
+      else if (key === 'relay:server') built = buildRelayServerPanel(s);
+      else built = buildRelayClientPanel(s);
+      built.key = key;
+      store.panels[key] = built;
+    }
     $id('panelHost').replaceChildren(built.node);
     store.panel = built;
   }
@@ -776,7 +942,7 @@
     form.appendChild(el('div', { class: 'field' },
       el('label', { class: 'label', for: 'shareTunnel', text: '使用隧道预设' }),
       select,
-      el('p', { class: 'hint', text: '选择隧道后自动填充端口与协议，仍可手动调整' })
+      el('p', { class: 'hint', text: '选择隧道后自动填充端口与协议，仍可手动调整（手动调整只影响本次共享，不会改动隧道预设）' })
     ));
 
     var port = portField({
@@ -817,7 +983,9 @@
     });
 
     var primary = el('button', { type: 'button', class: 'btn btn-primary btn-block' }, iconEl('play'), el('span', { text: '生成连接码' }));
-    var actions = el('div', { class: 'panel-actions' }, primary);
+    var regenerateBtn = el('button', { type: 'button', class: 'btn btn-ghost', title: '重新生成连接码（会断开当前已连接设备）', hidden: true },
+      iconEl('refresh'), el('span', { text: '重新生成' }));
+    var actions = el('div', { class: 'panel-actions' }, primary, regenerateBtn);
 
     var codeArea = el('textarea', {
       class: 'code-area mono',
@@ -965,6 +1133,30 @@
       });
     });
 
+    regenerateBtn.addEventListener('click', function () {
+      if (regenerateBtn.disabled) return;
+      var body = {
+        tunnelId: select.value || '',
+        port: Number(port.input.value),
+        proto: ui.p2pProto
+      };
+      openConfirm({
+        title: '重新生成连接码',
+        message: '重新生成会立即断开当前所有已连接设备，原连接码失效，确定继续吗？',
+        confirmText: '重新生成',
+        danger: true,
+        onConfirm: function () {
+          return apiSend('POST', '/api/p2p/share/stop')
+            .then(function () { return sleep(200); })
+            .then(function () { return apiSend('POST', '/api/p2p/share/start', body); })
+            .then(function () { return sleep(160); })
+            .then(function () {
+              return refresh().then(function () { toast('连接码已重新生成', 'success'); });
+            });
+        }
+      });
+    });
+
     return {
       node: node,
       update: function (state) {
@@ -975,10 +1167,14 @@
         fillTunnelSelect(select, state.tunnels);
 
         var show = !!p2p.code && p2p.phase !== 'stopped' && p2p.phase !== 'error';
-        result.hidden = !show;
+        // 准备阶段（NAT 探测/收集候选）也展示结果卡并给出进度占位，避免点击后界面长时间无变化。
+        var preparing = running && p2p.phase === 'preparing';
+        result.hidden = !(show || preparing);
         result.dataset.phase = p2p.phase || '';
         var isWaiting = p2p.phase === 'waiting';
         var isConnected = p2p.phase === 'connected';
+        codeArea.placeholder = preparing ? '正在探测 NAT 并收集候选地址…' : '';
+        regenerateBtn.hidden = !(running && show);
         if (show) {
           if (codeArea.value !== p2p.code) codeArea.value = p2p.code;
           natVal.textContent = p2p.natLabel || '识别中…';
@@ -988,6 +1184,13 @@
           candVal.textContent = (p2p.candidates && p2p.candidates.length)
             ? p2p.candidates.length + ' 个'
             : '—';
+        } else if (preparing) {
+          codeArea.value = '';
+          natVal.textContent = p2p.natLabel || '探测中';
+          setNatTone(natVal, p2p.natKind);
+          peerVal.textContent = '—';
+          upnpVal.textContent = '—';
+          candVal.textContent = '—';
         }
 
         // 回执码输入区常驻规则：P2P 共享启动后（activeMode=p2p-share，含准备阶段）始终显示，
@@ -1058,6 +1261,7 @@
       placeholder: 'HQ1-XXXX-XXXX-XXXX',
       spellcheck: 'false',
       autocapitalize: 'off',
+      maxlength: '8192',
       'aria-describedby': 'accessCodeErr'
     });
     codeInput.value = p2p.code || s.accessCode || '';
@@ -1074,14 +1278,18 @@
       var v = String(codeInput.value).trim();
       var msg = '';
       if (!v) msg = '请粘贴连接码';
-      else if (v.length < 6) msg = '连接码格式不正确';
+      else if (!/^HQ1-/i.test(v)) msg = '连接码格式不正确，应以 HQ1- 开头';
+      else if (v.length < 10) msg = '连接码过短，请重新复制完整内容';
+      else if (v.length > 8192) msg = '连接码过长';
       if (msg) {
         codeInput.classList.add('is-invalid');
+        codeInput.setAttribute('aria-invalid', 'true');
         codeErr.textContent = msg;
         codeErr.hidden = false;
         return false;
       }
       codeInput.classList.remove('is-invalid');
+      codeInput.removeAttribute('aria-invalid');
       codeErr.hidden = true;
       return true;
     }
@@ -1295,12 +1503,15 @@
     );
 
     var addrList = el('div', { class: 'addr-list' });
+    var addrSig = null;
     var addrSection = el('div', { class: 'field', hidden: true },
       el('span', { class: 'section-label', text: '给访问者的地址' }),
       addrList
     );
 
     var clientBody = el('tbody');
+    var clientSig = null;
+    var clientDurEls = [];
     var clientSection = el('div', { class: 'field', hidden: true },
       el('span', { class: 'section-label', text: '在线客户端' }),
       el('div', { class: 'table-wrap' },
@@ -1316,7 +1527,9 @@
       )
     );
 
-    var node = el('div', { class: 'panel' }, form, actions, errEl.node, tokenNotice, addrSection, clientSection);
+    var historyBlock = el('div', { class: 'history-block', hidden: true });
+
+    var node = el('div', { class: 'panel' }, form, actions, errEl.node, tokenNotice, addrSection, clientSection, historyBlock);
 
     primary.addEventListener('click', function () {
       var state = store.data;
@@ -1331,8 +1544,21 @@
         toast('请检查端口填写', 'error');
         return;
       }
+      var cp = Number(controlPort.input.value);
+      var dp = Number(dataPort.input.value);
+      controlPort.setError(cp < 100 ? '控制端口需在 100-65535 之间' : '');
+      dataPort.setError(dp < 100 ? '数据端口需在 100-65535 之间' : (dp === cp ? '数据端口不能与控制端口相同' : ''));
+      if (cp < 100 || dp < 100 || dp === cp) {
+        toast('请检查控制/数据端口填写', 'error');
+        return;
+      }
       var a = Number(portStart.input.value);
       var b = Number(portEnd.input.value);
+      if (a < 100) {
+        portStart.setError('起始端口需在 100-65535 之间');
+        toast('外网端口范围无效', 'error');
+        return;
+      }
       if (b < a) {
         portEnd.setError('结束端口不能小于起始端口');
         toast('外网端口范围无效', 'error');
@@ -1351,6 +1577,7 @@
       });
     });
 
+    // 列表按内容签名增量更新：1 秒轮询下结构未变时不重建 DOM，避免闪烁与点击丢失。
     function renderAddresses(state) {
       var rs = state.relayServer || {};
       var ip = rs.publicIP || (state.serverSettings && state.serverSettings.publicIP) || '';
@@ -1373,6 +1600,9 @@
           });
         });
       }
+      var sig = JSON.stringify(rows);
+      if (sig === addrSig) return;
+      addrSig = sig;
       if (!rows.length) {
         addrList.replaceChildren(el('p', { class: 'hint', text: '还没有隧道，新建隧道后这里会显示公网地址。' }));
         return;
@@ -1395,27 +1625,41 @@
     function renderClients(state) {
       var rs = state.relayServer || {};
       var clients = rs.clients || [];
-      clientBody.replaceChildren();
-      if (!clients.length) {
-        clientBody.appendChild(el('tr', {}, el('td', { class: 'empty-cell', colspan: '4', text: '暂无在线客户端' })));
-        return;
-      }
-      clients.forEach(function (c) {
+      var rows = clients.map(function (c) {
         var conns = 0;
         var bytes = 0;
-        var tunnels = c.tunnels || [];
-        tunnels.forEach(function (t) {
+        (c.tunnels || []).forEach(function (t) {
           conns += Number(t.conns) || 0;
           bytes += (Number(t.bytesIn) || 0) + (Number(t.bytesOut) || 0);
         });
+        return { name: c.name || '客户端', remote: c.remoteAddr || '—', conns: conns, bytes: bytes, duration: c.duration };
+      });
+      // 在线时长每秒都在变，不参与结构签名：结构稳定时只更新时长单元格。
+      var sig = JSON.stringify(rows.map(function (r) { return [r.name, r.remote, r.conns, r.bytes]; }));
+      if (sig === clientSig) {
+        rows.forEach(function (r, i) {
+          if (clientDurEls[i]) clientDurEls[i].textContent = formatDuration(r.duration);
+        });
+        return;
+      }
+      clientSig = sig;
+      clientDurEls = [];
+      clientBody.replaceChildren();
+      if (!rows.length) {
+        clientBody.appendChild(el('tr', {}, el('td', { class: 'empty-cell', colspan: '4', text: '暂无在线客户端' })));
+        return;
+      }
+      rows.forEach(function (r) {
+        var dur = el('td', { class: 'num', text: formatDuration(r.duration) });
+        clientDurEls.push(dur);
         clientBody.appendChild(el('tr', {},
           el('td', {},
-            el('span', { class: 'cell-strong', text: c.name || '客户端' }),
-            el('span', { class: 'cell-sub mono', text: c.remoteAddr || '—' })
+            el('span', { class: 'cell-strong', text: r.name }),
+            el('span', { class: 'cell-sub mono', text: r.remote })
           ),
-          el('td', { class: 'num', text: String(conns) }),
-          el('td', { class: 'num', text: formatBytes(bytes) }),
-          el('td', { class: 'num', text: formatDuration(c.duration) })
+          el('td', { class: 'num', text: String(r.conns) }),
+          el('td', { class: 'num', text: formatBytes(r.bytes) }),
+          dur
         ));
       });
     }
@@ -1439,6 +1683,9 @@
         if (running) {
           renderAddresses(state);
           renderClients(state);
+          renderHistory(historyBlock, rs.history);
+        } else {
+          historyBlock.hidden = true;
         }
 
         errEl.set(rs.error || '');
@@ -1490,6 +1737,8 @@
     var fpVal = el('span', { class: 'meta-v mono' });
     var statusVal = el('span', { class: 'meta-v' });
     var tunnelList = el('div', { class: 'addr-list' });
+    var tunnelSig = null;
+    var historyBlock = el('div', { class: 'history-block', hidden: true });
 
     var result = el('div', { class: 'result-card', hidden: true },
       el('div', { class: 'result-head' },
@@ -1504,7 +1753,7 @@
       tunnelList
     );
 
-    var node = el('div', { class: 'panel' }, form, actions, errEl.node, result);
+    var node = el('div', { class: 'panel' }, form, actions, errEl.node, result, historyBlock);
 
     primary.addEventListener('click', function () {
       var state = store.data;
@@ -1522,6 +1771,12 @@
         return;
       }
       server.input.classList.remove('is-invalid');
+      if (!String(token.input.value).trim()) {
+        token.input.classList.add('is-invalid');
+        toast('请填写访问令牌', 'error');
+        return;
+      }
+      token.input.classList.remove('is-invalid');
       if (!validateAll(validators)) {
         toast('请检查端口填写', 'error');
         return;
@@ -1529,7 +1784,7 @@
       var body = {
         server: host,
         port: Number(controlPort.input.value),
-        token: String(token.input.value)
+        token: String(token.input.value).trim()
       };
       runPrimary(primary, '已发起连接', function () {
         return apiSend('POST', '/api/relay/client/start', body);
@@ -1554,27 +1809,44 @@
         msgEl.hidden = !rc.message;
 
         errEl.set(rc.error || '');
+        if (result.hidden) {
+          historyBlock.hidden = true;
+        } else {
+          renderHistory(historyBlock, rc.history);
+        }
 
         var list = rc.tunnels || [];
-        tunnelList.replaceChildren();
-        if (!list.length) {
-          tunnelList.appendChild(el('p', { class: 'hint', text: '服务端尚未下发隧道或尚未连接。' }));
-        } else {
-          list.forEach(function (t) {
-            var copy = el('button', { type: 'button', class: 'mini-btn', title: '复制地址', 'aria-label': '复制地址' }, iconEl('copy'));
-            var addr = t.publicAddr || formatAddr(rc.publicIP, t.remoteStart, t.remoteEnd);
-            copy.addEventListener('click', function () { copyWithToast(addr, '地址已复制'); });
-            var bytes = (Number(t.bytesIn) || 0) + (Number(t.bytesOut) || 0);
-            tunnelList.appendChild(el('div', { class: 'addr-row' },
-              el('div', { class: 'addr-label' },
-                el('span', { class: 'addr-name', text: t.name || '隧道' }),
-                el('span', { class: 'addr-value mono', text: addr })
-              ),
-              el('span', { class: 'tag', text: '连接 ' + (Number(t.conns) || 0) }),
-              el('span', { class: 'tag', text: formatBytes(bytes) }),
-              copy
-            ));
-          });
+        var tunnelRows = list.map(function (t) {
+          return {
+            name: t.name || '隧道',
+            addr: t.publicAddr || formatAddr(rc.publicIP, t.remoteStart, t.remoteEnd),
+            conns: Number(t.conns) || 0,
+            bytes: (Number(t.bytesIn) || 0) + (Number(t.bytesOut) || 0),
+            error: t.error || ''
+          };
+        });
+        var sigNow = JSON.stringify(tunnelRows);
+        if (sigNow !== tunnelSig) {
+          tunnelSig = sigNow;
+          tunnelList.replaceChildren();
+          if (!tunnelRows.length) {
+            tunnelList.appendChild(el('p', { class: 'hint', text: '服务端尚未下发隧道或尚未连接。' }));
+          } else {
+            tunnelRows.forEach(function (row) {
+              var copy = el('button', { type: 'button', class: 'mini-btn', title: '复制地址', 'aria-label': '复制地址' }, iconEl('copy'));
+              copy.addEventListener('click', function () { copyWithToast(row.addr, '地址已复制'); });
+              tunnelList.appendChild(el('div', { class: 'addr-row' },
+                el('div', { class: 'addr-label' },
+                  el('span', { class: 'addr-name', text: row.name }),
+                  el('span', { class: 'addr-value mono', text: row.addr })
+                ),
+                row.error ? el('span', { class: 'tag tag-warn', title: row.error, text: '登记失败' }) : null,
+                el('span', { class: 'tag', text: '连接 ' + row.conns }),
+                el('span', { class: 'tag', text: formatBytes(row.bytes) }),
+                copy
+              ));
+            });
+          }
         }
       }
     };
@@ -1682,6 +1954,31 @@
   /* -------------------------------------------------------
      弹窗系统
      ------------------------------------------------------- */
+  // trapFocus 在容器内维持 Tab 焦点循环（模态框/日志抽屉可访问性）。
+  function trapFocus(container) {
+    if (!container) return;
+    container.addEventListener('keydown', function (event) {
+      if (event.key !== 'Tab') return;
+      var selector = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      var nodes = Array.prototype.filter.call(container.querySelectorAll(selector), function (n) {
+        return !n.hidden && n.getClientRects().length > 0;
+      });
+      if (!nodes.length) return;
+      var first = nodes[0];
+      var last = nodes[nodes.length - 1];
+      var active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !container.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
   function openModal(opts) {
     closeModal();
     store.lastFocused = document.activeElement;
@@ -1696,6 +1993,7 @@
       'aria-modal': 'true',
       'aria-labelledby': 'modalTitle'
     });
+    trapFocus(dialog);
 
     var head = el('header', { class: 'modal-head' },
       el('div', { class: 'modal-head-main' },
@@ -1793,7 +2091,7 @@
       id: 'tunnelName',
       placeholder: '例如：家里的远程桌面',
       value: t.name || '',
-      maxlength: '40',
+      maxlength: '48',
       spellcheck: 'false'
     });
     var nameErr = el('p', { class: 'field-error', hidden: true });
@@ -1975,9 +2273,9 @@
 
       if (model.portMode === 'single') {
         if (!single.validate()) { toast('端口需在 1-65535 之间', 'error'); return; }
+        if (!remoteSingle.validate()) { toast('外网端口需在 1-65535 之间', 'error'); return; }
         var p = Number(single.input.value);
         var rp = Number(remoteSingle.input.value || p);
-        if (!remoteSingle.validate()) { toast('外网端口需在 1-65535 之间', 'error'); return; }
         payload.port = p;
         payload.portStart = p;
         payload.portEnd = p;
@@ -1994,11 +2292,21 @@
           toast('端口范围无效', 'error');
           return;
         }
+        if (b - a > 1024) {
+          rangeEnd.setError('端口范围最多支持 1024 个端口');
+          toast('单条隧道最多支持 1024 个端口', 'error');
+          return;
+        }
         var ra = Number(remoteStart.input.value || a);
         var rb = Number(remoteEnd.input.value || b);
         if (rb < ra) {
           remoteEnd.setError('结束端口不能小于起始端口');
           toast('外网端口范围无效', 'error');
+          return;
+        }
+        if ((b - a) !== (rb - ra)) {
+          remoteEnd.setError('外网端口数量需与内网端口数量一致');
+          toast('外网端口数量需与内网端口数量一致', 'error');
           return;
         }
         payload.port = a;
@@ -2010,17 +2318,12 @@
 
       if (isEdit) payload.id = t.id;
 
-      setBtnLoading(saveBtn, true);
-      apiSend('POST', '/api/tunnels', payload).then(function () {
-        setBtnLoading(saveBtn, false);
-        saveBtn.replaceChildren(iconEl('check'), el('span', { text: isEdit ? '保存修改' : '创建隧道' }));
+      runSaveAction(saveBtn, 'check', isEdit ? '保存修改' : '创建隧道', function () {
+        return apiSend('POST', '/api/tunnels', payload);
+      }, function () {
         closeModal();
         toast(isEdit ? '隧道已保存' : '隧道已创建', 'success');
-        return sleep(150).then(refresh);
-      }).catch(function (err) {
-        setBtnLoading(saveBtn, false);
-        saveBtn.replaceChildren(iconEl('check'), el('span', { text: isEdit ? '保存修改' : '创建隧道' }));
-        toast((err && err.message) ? err.message : '保存失败', 'error');
+        sleep(150).then(refresh);
       });
     });
 
@@ -2082,17 +2385,23 @@
       }).filter(function (line) {
         return line.length > 0;
       });
-      setBtnLoading(saveBtn, true);
-      apiSend('POST', '/api/stun', { servers: list }).then(function () {
-        setBtnLoading(saveBtn, false);
-        saveBtn.replaceChildren(iconEl('check'), el('span', { text: '保存设置' }));
+      if (list.length < 1 || list.length > 16) {
+        toast('STUN 服务器数量必须在 1-16 之间', 'error');
+        return;
+      }
+      for (var si = 0; si < list.length; si++) {
+        var m = /^(.+):(\d{1,5})$/.exec(list[si]);
+        if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535) {
+          toast('STUN 服务器地址不合法：' + list[si], 'error');
+          return;
+        }
+      }
+      runSaveAction(saveBtn, 'check', '保存设置', function () {
+        return apiSend('POST', '/api/stun', { servers: list });
+      }, function () {
         closeModal();
         toast('STUN 设置已保存', 'success');
-        return sleep(150).then(refresh);
-      }).catch(function (err) {
-        setBtnLoading(saveBtn, false);
-        saveBtn.replaceChildren(iconEl('check'), el('span', { text: '保存设置' }));
-        toast((err && err.message) ? err.message : '保存失败', 'error');
+        sleep(150).then(refresh);
       });
     });
 
@@ -2126,10 +2435,14 @@
     var listEl = $id('logList');
     if (!listEl || store.logBusy) return;
     store.logBusy = true;
-    listEl.replaceChildren(el('div', { class: 'log-loading' },
-      el('span', { class: 'spinner' }),
-      el('span', { text: '正在读取日志…' })
-    ));
+    var hasList = listEl.children.length > 0;
+    // 已有列表时刷新不替换成 loading，避免 1 秒轮询/手动刷新导致抽屉闪烁。
+    if (!hasList) {
+      listEl.replaceChildren(el('div', { class: 'log-loading' },
+        el('span', { class: 'spinner' }),
+        el('span', { text: '正在读取日志…' })
+      ));
+    }
     apiGet('/api/logs').then(function (data) {
       var entries = (data && data.entries) || [];
       var path = (data && data.path) || (store.data && store.data.logPath) || '';
@@ -2152,40 +2465,67 @@
       listEl.appendChild(frag);
       listEl.scrollTop = listEl.scrollHeight;
     }).catch(function (err) {
-      listEl.replaceChildren(el('div', { class: 'log-empty' },
-        el('span', { text: '日志读取失败：' + ((err && err.message) ? err.message : '未知错误') })
-      ));
+      var msg = '日志读取失败：' + ((err && err.message) ? err.message : '未知错误');
+      if (hasList && listEl.children.length) {
+        toast(msg, 'error');
+      } else {
+        listEl.replaceChildren(el('div', { class: 'log-empty' }, el('span', { text: msg })));
+      }
     }).then(function () {
       store.logBusy = false;
     });
   }
 
   function clearLogs() {
-    apiSend('DELETE', '/api/logs').then(function () {
-      toast('日志已清空', 'success');
-      loadLogs();
-    }).catch(function (err) {
-      toast((err && err.message) ? err.message : '清空失败', 'error');
+    if (store.logBusy) return;
+    // 清空日志不可恢复：复用自绘确认框，不再静默直接删除。
+    openConfirm({
+      title: '清空日志',
+      message: '确定要清空全部运行日志吗？此操作不可撤销（已导出的文件不受影响）。',
+      confirmText: '清空日志',
+      danger: true,
+      onConfirm: function () {
+        return apiSend('DELETE', '/api/logs').then(function () {
+          toast('日志已清空', 'success');
+          loadLogs();
+        });
+      }
     });
   }
 
   function exportLogs() {
-    var a = document.createElement('a');
-    a.href = '/api/logs/export';
-    a.download = 'hq-iplauncher-logs.txt';
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function () { a.remove(); }, 0);
+    var btn = $id('btnLogExport');
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    // 用 fetch 下载：HTTP 错误/断网时能给出明确提示，而不是静默失败。
+    fetch('/api/logs/export', { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) throw new Error('请求失败（HTTP ' + res.status + '）');
+      return res.blob();
+    }).then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'hq-iplauncher-logs.txt';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { a.remove(); URL.revokeObjectURL(url); }, 0);
+      toast('日志已导出', 'success');
+    }).catch(function (err) {
+      toast('日志导出失败：' + ((err && err.message) ? err.message : '未知错误'), 'error');
+    }).then(function () {
+      if (btn) btn.disabled = false;
+    });
   }
 
   /* -------------------------------------------------------
      控制台提示
      ------------------------------------------------------- */
-  function showConsoleHint(text) {
+  function showConsoleHint(text, detail) {
     var box = $id('consoleHint');
     if (!box) return;
     $id('consoleHintText').textContent = text;
+    box.title = detail || '';
     box.hidden = false;
   }
 
@@ -2234,6 +2574,7 @@
         if (ui.relayRole === role) return;
         ui.relayRole = role;
         ui.relayRoleTouched = true;
+        try { localStorage.setItem('hq.relayRole', role); } catch (e) { /* 忽略 */ }
         store.roleSig = '';
         if (store.data) render();
         return;
@@ -2280,11 +2621,53 @@
   }
 
   function showQuitOverlay() {
+    // 主动退出后不再轮询本地接口，避免退出遮罩后还持续报错刷提示。
+    store.pollStopped = true;
+    if (store.pollTimer) clearInterval(store.pollTimer);
+    removeOfflineOverlay();
     var overlay = el('div', { class: 'quit-overlay' },
       el('div', { class: 'quit-card' },
         el('div', { class: 'quit-mark', text: 'H' }),
         el('h2', { text: 'hq-IPlauncher 已退出' }),
         el('p', { text: '所有隧道已停止，现在可以关闭此页面。再次双击 hq-IPlauncher.exe 即可重新打开控制台。' })
+      )
+    );
+    document.body.appendChild(overlay);
+  }
+
+  // removeOfflineOverlay 在本地服务恢复响应后移除离线遮罩。
+  function removeOfflineOverlay() {
+    var node = $id('offlineOverlay');
+    if (node) node.remove();
+  }
+
+  // showOfflineOverlay 在连续多次无法连接本地服务时展示可重试的引导遮罩，
+  // 避免只显示开发者向的请求错误，让用户明确知道程序已退出/无响应且可重试。
+  function showOfflineOverlay() {
+    if (store.pollStopped || $id('offlineOverlay')) return;
+    var retryBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm', text: '重试连接' });
+    retryBtn.addEventListener('click', function () {
+      if (retryBtn.disabled) return;
+      retryBtn.disabled = true;
+      retryBtn.textContent = '正在重试…';
+      refresh().then(function () {
+        if ($id('offlineOverlay')) {
+          retryBtn.disabled = false;
+          retryBtn.textContent = '重试连接';
+        }
+      });
+    });
+    var overlay = el('div', {
+      class: 'quit-overlay',
+      id: 'offlineOverlay',
+      role: 'alertdialog',
+      'aria-label': '无法连接本地服务'
+    },
+      el('div', { class: 'quit-card' },
+        el('div', { class: 'quit-mark', text: '!' }),
+        el('h2', { text: '无法连接本地服务' }),
+        el('p', { text: 'hq-IPlauncher 可能已退出或本地服务暂时无响应。请确认程序仍在运行；如已退出，请重新启动 hq-IPlauncher。' }),
+        el('div', { class: 'inline-actions' }, retryBtn)
       )
     );
     document.body.appendChild(overlay);
@@ -2304,11 +2687,18 @@
     var quitBtn = $id('btnQuit');
     if (quitBtn) {
       quitBtn.addEventListener('click', function () {
-        if (!window.confirm('退出 hq-IPlauncher？正在运行的隧道会立即断开。')) return;
-        apiSend('POST', '/api/quit').then(function () {
-          showQuitOverlay();
-        }).catch(function (err) {
-          toast('退出失败：' + ((err && err.message) ? err.message : '未知错误'), 'error');
+        // 与其他危险操作一致，使用自绘确认框而不是浏览器原生 confirm。
+        openConfirm({
+          title: '退出 hq-IPlauncher',
+          message: '退出后正在运行的隧道会立即断开，确定要退出吗？',
+          confirmText: '退出',
+          danger: true,
+          onConfirm: function () {
+            return apiSend('POST', '/api/quit').then(function () {
+              closeModal();
+              showQuitOverlay();
+            });
+          }
         });
       });
     }
@@ -2324,6 +2714,7 @@
 
   function bindGlobal() {
     var layer = $id('modalLayer');
+    trapFocus($id('logDrawer'));
     // 只有「在遮罩上按下、也在遮罩上释放」才算点击外部。
     // 在输入框内拖选文字到弹窗外释放时，浏览器同样会把 click 派发到遮罩，
     // 仅凭 event.target 判断会误关弹窗。
@@ -2355,6 +2746,11 @@
       if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
       var accent = localStorage.getItem('hq.accent');
       if (accent) applyAccent(accent);
+      var savedRole = localStorage.getItem('hq.relayRole');
+      if (savedRole === 'server' || savedRole === 'client') {
+        ui.relayRole = savedRole;
+        ui.relayRoleTouched = true;
+      }
     } catch (e) {
       applyAccent(document.documentElement.dataset.accent || 'indigo');
     }
@@ -2366,7 +2762,8 @@
     bindFooter();
     bindGlobal();
     refresh();
-    setInterval(function () {
+    store.pollTimer = setInterval(function () {
+      if (store.pollStopped) return;
       refresh();
     }, 1000);
   }

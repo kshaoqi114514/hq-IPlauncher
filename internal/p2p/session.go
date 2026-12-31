@@ -2,18 +2,15 @@ package p2p
 
 import (
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
-	"io"
-	"math"
-	"net"
-	"sync"
-	"time"
-
+	"fmt"
 	"hqip/internal/aeadchan"
 	"hqip/internal/mux"
 	"hqip/internal/netx"
 	"hqip/internal/tlsutil"
+	"io"
+	"net"
+	"time"
 )
 
 // maxVisitorUDP 是访问端 / 共享端同时跟踪的 UDP 访客映射上限。
@@ -71,7 +68,8 @@ func tlsServer(raw net.Conn, id *tlsutil.Identity, peerFP [32]byte) (*tls.Conn, 
 	tc := tls.Server(raw, cfg)
 	_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := tc.Handshake(); err != nil {
-		return nil, errors.New("TLS 握手失败：" + err.Error())
+		// 用 %w 保留错误链：上层可用 errors.Is(err, tlsutil.ErrPinMismatch) 精确识别指纹不一致。
+		return nil, fmt.Errorf("TLS 握手失败：%w", err)
 	}
 	_ = tc.SetDeadline(time.Time{})
 	return tc, nil
@@ -83,7 +81,8 @@ func tlsClient(raw net.Conn, id *tlsutil.Identity, peerFP [32]byte) (*tls.Conn, 
 	tc := tls.Client(raw, cfg)
 	_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := tc.Handshake(); err != nil {
-		return nil, errors.New("TLS 握手失败：" + err.Error())
+		// 同上：保留错误链供上层区分“指纹不匹配”与普通握手失败。
+		return nil, fmt.Errorf("TLS 握手失败：%w", err)
 	}
 	_ = tc.SetDeadline(time.Time{})
 	return tc, nil
@@ -101,258 +100,10 @@ func verifyPeerFP(tc *tls.Conn, want [32]byte) error {
 	return nil
 }
 
-// proxyTCP 把子流与本地 TCP 服务互连。
-func proxyTCP(st *mux.Stream, target string) {
-	defer st.Close()
-	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
-	if err != nil {
+// logConnIssue 只在非正常收尾的转发错误上写日志；logf 为 nil 时静默。
+func logConnIssue(logf func(string, ...any), what string, err error) {
+	if logf == nil || netx.IsBenignConnErr(err) {
 		return
 	}
-	defer conn.Close()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(conn, st)
-		if cw, ok := conn.(*net.TCPConn); ok {
-			_ = cw.CloseWrite()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(st, conn)
-		_ = st.CloseWrite()
-	}()
-	wg.Wait()
-}
-
-// serveLocalTCP 在访问端把本地 TCP 连接映射为子流。
-func serveLocalTCP(ln net.Listener, mc *mux.Conn) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func(c net.Conn) {
-			defer c.Close()
-			st, err := mc.Open()
-			if err != nil {
-				return
-			}
-			done := make(chan struct{}, 2)
-			go func() {
-				_, _ = io.Copy(st, c)
-				_ = st.CloseWrite()
-				done <- struct{}{}
-			}()
-			go func() {
-				_, _ = io.Copy(c, st)
-				if cw, ok := c.(*net.TCPConn); ok {
-					_ = cw.CloseWrite()
-				}
-				done <- struct{}{}
-			}()
-			<-done
-			<-done
-			_ = st.Close()
-		}(c)
-	}
-}
-
-// serveTunnelTCP 在共享端接受子流并连接本机服务。
-func serveTunnelTCP(mc *mux.Conn, target string, enabled bool) {
-	for {
-		st, err := mc.Accept()
-		if err != nil {
-			return
-		}
-		if !enabled {
-			_ = st.Close()
-			continue
-		}
-		go proxyTCP(st, target)
-	}
-}
-
-type udpPeer struct {
-	conn *net.UDPConn
-	last int64
-}
-
-// serveTunnelUDP 在共享端把加密数据报转发到本机 UDP 服务。
-func serveTunnelUDP(dg datagramIO, target string, enabled bool) {
-	if dg == nil || !enabled {
-		return
-	}
-	var mu sync.Mutex
-	peers := make(map[uint32]*udpPeer)
-	defer func() {
-		mu.Lock()
-		for _, p := range peers {
-			_ = p.conn.Close()
-		}
-		peers = map[uint32]*udpPeer{}
-		mu.Unlock()
-	}()
-	for {
-		pkt, err := dg.Recv(800 * time.Millisecond)
-		if err != nil {
-			if errors.Is(err, errDgramTimeout) {
-				continue
-			}
-			return
-		}
-		if len(pkt) < 5 {
-			continue
-		}
-		id := binary.BigEndian.Uint32(pkt[:4])
-		payload := pkt[4:]
-		mu.Lock()
-		p := peers[id]
-		if p == nil {
-			if len(peers) >= maxVisitorUDP {
-				// 访客数达到上限：淘汰最久未活跃的一条（并关闭其上报套接字），
-				// 不能直接丢弃新访客的数据报。
-				var oldID uint32
-				oldest := int64(math.MaxInt64)
-				for pid, pp := range peers {
-					if pp.last < oldest {
-						oldest = pp.last
-						oldID = pid
-					}
-				}
-				if op := peers[oldID]; op != nil {
-					delete(peers, oldID)
-					_ = op.conn.Close()
-				}
-			}
-			raddr, err := net.ResolveUDPAddr("udp", target)
-			if err != nil {
-				mu.Unlock()
-				continue
-			}
-			conn, err := net.DialUDP("udp", nil, raddr)
-			if err != nil {
-				mu.Unlock()
-				continue
-			}
-			p = &udpPeer{conn: conn, last: time.Now().Unix()}
-			peers[id] = p
-			go func(id uint32, p *udpPeer) {
-				buf := make([]byte, 65535)
-				for {
-					_ = p.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-					n, err := p.conn.Read(buf)
-					if err != nil {
-						break
-					}
-					out := make([]byte, 4+n)
-					binary.BigEndian.PutUint32(out, id)
-					copy(out[4:], buf[:n])
-					if err := dg.Send(out); err != nil {
-						break
-					}
-				}
-				mu.Lock()
-				delete(peers, id)
-				mu.Unlock()
-				_ = p.conn.Close()
-			}(id, p)
-		}
-		p.last = time.Now().Unix()
-		mu.Unlock()
-		_, _ = p.conn.Write(payload)
-	}
-}
-
-// visitorUDP 在访问端维护「访客来源地址 ↔ 会话 ID」映射并双向转发。
-type visitorUDP struct {
-	conn  *net.UDPConn
-	dg    datagramIO
-	mu    sync.Mutex
-	byID  map[uint32]*net.UDPAddr
-	bySrc map[string]uint32
-	last  map[uint32]int64
-	next  uint32
-}
-
-func newVisitorUDP(conn *net.UDPConn, dg datagramIO) *visitorUDP {
-	v := &visitorUDP{
-		conn:  conn,
-		dg:    dg,
-		byID:  make(map[uint32]*net.UDPAddr),
-		bySrc: make(map[string]uint32),
-		last:  make(map[uint32]int64),
-	}
-	go v.readLocal()
-	go v.readRemote()
-	return v
-}
-
-func (v *visitorUDP) readLocal() {
-	buf := make([]byte, 65535)
-	for {
-		n, src, err := v.conn.ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		key := src.String()
-		v.mu.Lock()
-		id, ok := v.bySrc[key]
-		if !ok {
-			if len(v.bySrc) >= maxVisitorUDP {
-				// 达到上限：淘汰最久未活跃的访客映射，为当前新访客腾出位置。
-				// 被淘汰的访客之后再发包会按新访客重新建表，不会丢数据。
-				oldKey := ""
-				oldID := uint32(0)
-				oldest := int64(math.MaxInt64)
-				for k, sid := range v.bySrc {
-					if t := v.last[sid]; t < oldest {
-						oldest = t
-						oldKey = k
-						oldID = sid
-					}
-				}
-				if oldKey != "" {
-					delete(v.bySrc, oldKey)
-					delete(v.byID, oldID)
-					delete(v.last, oldID)
-				}
-			}
-			v.next++
-			id = v.next
-			v.bySrc[key] = id
-			cp := *src
-			v.byID[id] = &cp
-		}
-		v.last[id] = time.Now().Unix()
-		v.mu.Unlock()
-		out := make([]byte, 4+n)
-		binary.BigEndian.PutUint32(out, id)
-		copy(out[4:], buf[:n])
-		_ = v.dg.Send(out)
-	}
-}
-
-func (v *visitorUDP) readRemote() {
-	for {
-		pkt, err := v.dg.Recv(800 * time.Millisecond)
-		if err != nil {
-			if errors.Is(err, errDgramTimeout) {
-				continue
-			}
-			return
-		}
-		if len(pkt) < 5 {
-			continue
-		}
-		id := binary.BigEndian.Uint32(pkt[:4])
-		v.mu.Lock()
-		addr := v.byID[id]
-		v.mu.Unlock()
-		if addr == nil {
-			continue
-		}
-		_, _ = v.conn.WriteToUDP(pkt[4:], addr)
-	}
+	logf("%s：%v", what, err)
 }

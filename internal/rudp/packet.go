@@ -24,8 +24,6 @@ const (
 	pktDATA   pktType = 3
 	pktACK    pktType = 4
 	pktFIN    pktType = 5
-	pktRST    pktType = 6
-	pktPING   pktType = 7
 )
 
 var (
@@ -66,7 +64,7 @@ func parsePacket(b []byte) (header, []byte, error) {
 		return h, nil, ErrProtocol
 	}
 	switch pktType(b[1]) {
-	case pktSYN, pktSYNACK, pktDATA, pktACK, pktFIN, pktRST, pktPING:
+	case pktSYN, pktSYNACK, pktDATA, pktACK, pktFIN:
 		h.typ = pktType(b[1])
 	default:
 		return h, nil, ErrProtocol

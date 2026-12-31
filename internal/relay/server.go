@@ -11,14 +11,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"sort"
-	"strconv"
-	"sync"
-	"sync/atomic"
-	"time"
-
 	"hqip/internal/aeadchan"
 	"hqip/internal/config"
 	"hqip/internal/frag"
@@ -27,19 +19,17 @@ import (
 	"hqip/internal/proto"
 	"hqip/internal/stun"
 	"hqip/internal/tlsutil"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-const (
-	maxClients        = 16
-	maxPortsPerTunnel = 64
-	maxVisitorUDP     = 512
-	handshakeTimeout  = 10 * time.Second
-	visitorTimeout    = 12 * time.Second
-	// maxVisitorTCP 是服务端同时承载的访客 TCP 连接上限，防止公网端口被慢连接耗尽 goroutine/FD。
-	maxVisitorTCP = 512
-	// visitorIdleTimeout 是访客双向转发链路的空闲超时；任一方向持续有流量会不断续期。
-	visitorIdleTimeout = 10 * time.Minute
-)
+// udpDropLogEvery 是 UDP 丢弃日志的采样间隔，避免限速/队列满时刷屏。
+const udpDropLogEvery = 1000
 
 // ServerConfig 是中转服务端配置。
 type ServerConfig struct {
@@ -56,6 +46,8 @@ type ServerConfig struct {
 	STUN        []string
 	IdentityDir string
 	Logger      *logx.Logger
+	// Limits 是可选运行限制；零值字段使用默认值（见 ServerLimits.WithDefaults）。
+	Limits ServerLimits
 }
 
 // ClientInfo 是服务端视角的在线客户端。
@@ -70,15 +62,16 @@ type ClientInfo struct {
 
 // ServerStatus 是中转服务端状态。
 type ServerStatus struct {
-	Running     bool         `json:"running"`
-	PublicIP    string       `json:"publicIP"`
-	ControlPort int          `json:"controlPort"`
-	DataPort    int          `json:"dataPort"`
-	Token       string       `json:"token"`
-	PortStart   int          `json:"portStart"`
-	PortEnd     int          `json:"portEnd"`
-	Clients     []ClientInfo `json:"clients"`
-	Error       string       `json:"error"`
+	Running     bool           `json:"running"`
+	PublicIP    string         `json:"publicIP"`
+	ControlPort int            `json:"controlPort"`
+	DataPort    int            `json:"dataPort"`
+	Token       string         `json:"token"`
+	PortStart   int            `json:"portStart"`
+	PortEnd     int            `json:"portEnd"`
+	Clients     []ClientInfo   `json:"clients"`
+	Error       string         `json:"error"`
+	History     []HistoryPoint `json:"history,omitempty"`
 }
 
 type serverSession struct {
@@ -93,10 +86,13 @@ type serverSession struct {
 
 	tunnels map[string]*tunnelBinding
 
-	udp     *aeadchan.Channel
-	udpFrag *frag.Chan
-	udpAddr atomic.Pointer[net.UDPAddr]
-	udpQ    chan []byte
+	udp        *aeadchan.Channel
+	udpFrag    *frag.Chan
+	udpAddr    atomic.Pointer[net.UDPAddr]
+	udpQ       chan []byte
+	udpLimiter *netx.RateLimiter
+	udpDrops   atomic.Uint64 // 超过单会话限速丢弃的数据报累计数
+	udpQFull   atomic.Uint64 // 入站队列满丢弃的数据报累计数
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -126,11 +122,8 @@ type portBinding struct {
 	tcpLn   net.Listener
 	udpConn *net.UDPConn
 
-	mu       sync.Mutex
-	visitors map[string]uint32
-	byID     map[uint32]*net.UDPAddr
-	lastSeen map[uint32]int64
-	nextID   uint32
+	// visitors 维护本外网端口上的「访客来源地址 ↔ 会话 ID」映射与 LRU 淘汰。
+	visitors *netx.VisitorTable
 }
 
 type tunnelBinding struct {
@@ -150,7 +143,9 @@ type pendingVisitor struct {
 	tunnel *tunnelBinding
 	port   int
 	ch     chan net.Conn
-	at     time.Time
+	// fail 在客户端回报无法转发（本地服务拨号失败等）时关闭，提前结束访客等待。
+	fail chan struct{}
+	at   time.Time
 }
 
 // Server 是中转服务端。
@@ -165,7 +160,6 @@ type Server struct {
 	mu        sync.Mutex
 	clients   map[string]*serverSession
 	bySession map[uint64]*serverSession
-	tunnels   map[string]*tunnelBinding
 	byTag     map[uint32]*portBinding
 	usedPorts map[int]string
 	pending   map[string]*pendingVisitor
@@ -185,6 +179,11 @@ type Server struct {
 	limitMu    sync.Mutex
 	limits     map[string]*netx.RateLimiter
 	dataLimits map[string]*netx.RateLimiter
+
+	// lim 是已补全默认值并校验过的运行限制。
+	lim ServerLimits
+	// history 保存最近采样点（受 s.mu 保护），Status 返回其副本。
+	history []HistoryPoint
 
 	status   ServerStatus
 	statusMu sync.Mutex
@@ -207,6 +206,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.ListenHost == "" {
 		cfg.ListenHost = "0.0.0.0"
 	}
+	cfg.Limits = cfg.Limits.WithDefaults()
 	if cfg.IdentityDir == "" {
 		return nil, errors.New("缺少服务端身份目录")
 	}
@@ -240,14 +240,15 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		token:      token,
 		clients:    make(map[string]*serverSession),
 		bySession:  make(map[uint64]*serverSession),
-		tunnels:    make(map[string]*tunnelBinding),
 		byTag:      make(map[uint32]*portBinding),
 		usedPorts:  make(map[int]string),
 		pending:    make(map[string]*pendingVisitor),
 		stop:       make(chan struct{}),
 		sem:        make(chan struct{}, 64),
-		visitorSem: make(chan struct{}, maxVisitorTCP),
+		visitorSem: make(chan struct{}, cfg.Limits.MaxVisitorTCP),
 		ready:      make(chan struct{}),
+		lim:        cfg.Limits,
+		history:    make([]HistoryPoint, 0, historyMax),
 		limits:     make(map[string]*netx.RateLimiter),
 		dataLimits: make(map[string]*netx.RateLimiter),
 	}
@@ -336,6 +337,9 @@ func (s *Server) Run(ctx context.Context) error {
 		s.publicIP = ip
 		s.cfg.PublicIP = ip
 		s.mu.Unlock()
+		if ip == "" {
+			s.logError("未能自动探测公网地址，请通过 --public-ip 或界面手动填写公网 IP")
+		}
 	} else {
 		s.mu.Lock()
 		s.publicIP = s.cfg.PublicIP
@@ -369,7 +373,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 func detectPublicIP(ctx context.Context, servers []string) string {
 	if len(servers) == 0 {
-		servers = config.Default().STUN
+		servers = config.DefaultSTUN()
 	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err == nil {
@@ -381,14 +385,35 @@ func detectPublicIP(ctx context.Context, servers []string) string {
 			}
 		}
 	}
-	// 回退：取默认路由网卡的本地地址。
-	if c, err := net.DialTimeout("udp4", "8.8.8.8:80", time.Second); err == nil {
-		defer c.Close()
-		if la, ok := c.LocalAddr().(*net.UDPAddr); ok && la.IP != nil && !la.IP.IsLoopback() {
-			return la.IP.String()
+	// 回退：不再硬编码外连探测地址，直接取本机非回环 IPv4（可能是内网地址，由用户显式配置纠正）。
+	return firstLocalIPv4()
+}
+
+// firstLocalIPv4 返回本机第一个处于启用状态的非回环 IPv4 地址。
+func firstLocalIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4 := ipnet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
+				return v4.String()
+			}
 		}
 	}
-	return "127.0.0.1"
+	return ""
 }
 
 func (s *Server) setStatus(f func(*ServerStatus)) {
@@ -398,6 +423,9 @@ func (s *Server) setStatus(f func(*ServerStatus)) {
 }
 
 // Status 返回服务端状态快照。
+// Limits 返回服务端当前实际生效的运行限制（创建时确定，运行期间不变）。
+func (s *Server) Limits() ServerLimits { return s.lim }
+
 func (s *Server) Status() ServerStatus {
 	st := ServerStatus{}
 	s.statusMu.Lock()
@@ -405,6 +433,7 @@ func (s *Server) Status() ServerStatus {
 	s.statusMu.Unlock()
 
 	s.mu.Lock()
+	st.History = append([]HistoryPoint(nil), s.history...)
 	st.Clients = make([]ClientInfo, 0, len(s.clients))
 	now := time.Now()
 	for _, sess := range s.clients {
@@ -478,7 +507,7 @@ func (s *Server) handleConn(c net.Conn, dataPort bool) {
 		_ = c.Close()
 		return
 	}
-	_ = tc.SetDeadline(time.Now().Add(handshakeTimeout))
+	_ = tc.SetDeadline(time.Now().Add(s.lim.HandshakeTimeout))
 	var first message
 	if err := proto.ReadJSON(tc, &first); err != nil {
 		_ = tc.Close()
@@ -553,23 +582,24 @@ func (s *Server) handleControl(tc *tls.Conn, hello *message) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || len(s.clients) >= maxClients {
+	if s.closed || len(s.clients) >= s.lim.MaxClients {
 		s.mu.Unlock()
 		s.sendAndClose(tc, &message{Type: msgError, Error: "服务端已满，请稍后再试"})
 		return
 	}
 	id, _ := proto.NewID()
 	sess := &serverSession{
-		id:        id,
-		name:      sanitizeName(hello.Name),
-		fp:        fp,
-		remote:    tc.RemoteAddr().String(),
-		conn:      tc,
-		created:   time.Now(),
-		sessionID: randomUint64(),
-		tunnels:   make(map[string]*tunnelBinding),
-		udpQ:      make(chan []byte, 256),
-		closed:    make(chan struct{}),
+		id:         id,
+		name:       sanitizeName(hello.Name),
+		fp:         fp,
+		remote:     tc.RemoteAddr().String(),
+		conn:       tc,
+		created:    time.Now(),
+		sessionID:  randomUint64(),
+		tunnels:    make(map[string]*tunnelBinding),
+		udpQ:       make(chan []byte, 256),
+		udpLimiter: netx.NewRateLimiter(s.lim.UDPPacketsPerSec, s.lim.UDPBurst),
+		closed:     make(chan struct{}),
 	}
 	s.clients[id] = sess
 	s.bySession[sess.sessionID] = sess
@@ -635,575 +665,40 @@ func (s *Server) handleControl(tc *tls.Conn, hello *message) {
 	s.readControl(sess)
 }
 
-func sanitizeName(name string) string {
-	r := []rune(name)
-	if len(r) == 0 {
-		return "未命名客户端"
-	}
-	if len(r) > 32 {
-		r = r[:32]
-	}
-	out := make([]rune, 0, len(r))
-	for _, c := range r {
+// sanitizeDisplayName 清洗客户端上报的展示名称：去掉控制字符（含换行）、裁剪首尾空白、
+// 截断到 maxRunes 个字符，空值回退到 fallback，避免异常文本进入日志、状态与界面。
+func sanitizeDisplayName(name, fallback string, maxRunes int) string {
+	out := make([]rune, 0, len([]rune(name)))
+	for _, c := range []rune(name) {
 		if c < 0x20 || c == 0x7f {
 			continue
 		}
 		out = append(out, c)
 	}
-	if len(out) == 0 {
-		return "未命名客户端"
+	s := strings.TrimSpace(string(out))
+	if r := []rune(s); len(r) > maxRunes {
+		s = string(r[:maxRunes])
 	}
-	return string(out)
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+// sanitizeName 清洗客户端认证时上报的连接名。
+func sanitizeName(name string) string {
+	return sanitizeDisplayName(name, "未命名客户端", 32)
+}
+
+// sanitizeTunnelName 清洗客户端登记的隧道名，规则与桌面端配置截断（48 字符）保持一致。
+func sanitizeTunnelName(name string) string {
+	return sanitizeDisplayName(name, "未命名隧道", 48)
 }
 
 func randomUint64() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:])&0x7fffffffffffffff | 1
-}
-
-func (s *Server) sendAndClose(c net.Conn, m *message) {
-	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	_ = proto.WriteJSON(c, m)
-	_ = c.Close()
-}
-
-func (s *Server) readControl(sess *serverSession) {
-	defer s.removeClient(sess)
-	defer s.guard()
-	for {
-		var m message
-		_ = sess.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-		if err := proto.ReadJSON(sess.conn, &m); err != nil {
-			return
-		}
-		switch m.Type {
-		case msgRegister:
-			s.handleRegister(sess, &m)
-		case msgPing:
-			if err := sess.send(&message{Type: msgPong}); err != nil {
-				return
-			}
-		case msgDataHello:
-			// 数据连接不会走控制通道，忽略。
-		default:
-			return
-		}
-	}
-}
-
-func (s *Server) handleRegister(sess *serverSession, m *message) {
-	if len(m.Tunnels) > proto.MaxTunnels {
-		_ = sess.send(&message{Type: msgError, Error: "隧道数量超出上限"})
-		return
-	}
-	s.dropTunnels(sess)
-	results := make([]TunnelResult, 0, len(m.Tunnels))
-	for _, spec := range m.Tunnels {
-		results = append(results, s.addTunnel(sess, spec))
-	}
-	if err := sess.send(&message{Type: msgRegistered, Result: results}); err != nil {
-		return
-	}
-	s.pushStats()
-}
-
-func (s *Server) addTunnel(sess *serverSession, spec TunnelSpec) TunnelResult {
-	res := TunnelResult{ID: spec.ID, Name: spec.Name}
-	protoName, err := proto.NormalizeProto(spec.Proto)
-	if err != nil || spec.ID == "" || len(spec.ID) > 32 {
-		res.Error = "隧道参数不合法"
-		return res
-	}
-	if !proto.ValidPort(spec.LocalPort) || !proto.ValidHost(spec.LocalHost) {
-		res.Error = "内网地址不合法"
-		return res
-	}
-	start, end := spec.RemoteStart, spec.RemoteEnd
-	if start == 0 {
-		start = s.cfg.PortStart
-	}
-	if end == 0 {
-		end = start
-	}
-	if err := proto.ValidatePortRange(start, end); err != nil {
-		res.Error = err.Error()
-		return res
-	}
-	if start < s.cfg.PortStart || end > s.cfg.PortEnd {
-		res.Error = fmt.Sprintf("外网端口必须在 %d-%d 范围内", s.cfg.PortStart, s.cfg.PortEnd)
-		return res
-	}
-	if end-start+1 > maxPortsPerTunnel {
-		res.Error = "单条隧道端口数量超出上限"
-		return res
-	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		res.Error = "服务端已关闭"
-		return res
-	}
-	for p := start; p <= end; p++ {
-		if _, used := s.usedPorts[p]; used {
-			s.mu.Unlock()
-			res.Error = fmt.Sprintf("外网端口 %d 已被占用", p)
-			return res
-		}
-	}
-	tb := &tunnelBinding{id: spec.ID, name: spec.Name, spec: spec, sess: sess}
-	var created []*portBinding
-	rollback := func() {
-		for _, pb := range created {
-			if pb.tcpLn != nil {
-				_ = pb.tcpLn.Close()
-			}
-			if pb.udpConn != nil {
-				_ = pb.udpConn.Close()
-			}
-			delete(s.usedPorts, pb.port)
-			delete(s.byTag, pb.tag)
-		}
-	}
-	host := s.cfg.ListenHost
-	for p := start; p <= end; p++ {
-		pb := &portBinding{
-			port:     p,
-			tag:      s.uniqueTagLocked(),
-			tunnel:   tb,
-			visitors: make(map[string]uint32),
-			byID:     make(map[uint32]*net.UDPAddr),
-			lastSeen: make(map[uint32]int64),
-		}
-		if protoName == "tcp" || protoName == "both" {
-			ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(p)))
-			if err != nil {
-				rollback()
-				s.mu.Unlock()
-				res.Error = fmt.Sprintf("外网端口 %d/TCP 监听失败", p)
-				return res
-			}
-			pb.tcpLn = ln
-		}
-		if protoName == "udp" || protoName == "both" {
-			ua, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(host, strconv.Itoa(p)))
-			if err == nil {
-				var uc *net.UDPConn
-				uc, err = net.ListenUDP("udp4", ua)
-				if err == nil {
-					pb.udpConn = uc
-				}
-			}
-			if err != nil {
-				rollback()
-				s.mu.Unlock()
-				res.Error = fmt.Sprintf("外网端口 %d/UDP 监听失败", p)
-				return res
-			}
-		}
-		s.usedPorts[p] = spec.ID
-		s.byTag[pb.tag] = pb
-		created = append(created, pb)
-		tb.ports = append(tb.ports, pb)
-		res.Ports = append(res.Ports, PortMap{External: p, Tag: pb.tag})
-	}
-	s.tunnels[spec.ID] = tb
-	sess.tunnels[spec.ID] = tb
-	s.mu.Unlock()
-
-	for _, pb := range created {
-		pb := pb
-		if pb.tcpLn != nil {
-			go s.acceptVisitorTCP(pb)
-		}
-		if pb.udpConn != nil {
-			go s.udpVisitorLoop(pb)
-		}
-	}
-	res.RemoteStart, res.RemoteEnd = start, end
-	s.logf("客户端 %s 登记隧道 %s（%s），外网端口 %d-%d", sess.id, spec.Name, spec.ID, start, end)
-	return res
-}
-
-func (s *Server) uniqueTagLocked() uint32 {
-	for {
-		var b [4]byte
-		_, _ = rand.Read(b[:])
-		tag := binary.BigEndian.Uint32(b[:])
-		if tag == 0 {
-			continue
-		}
-		if _, ok := s.byTag[tag]; !ok {
-			return tag
-		}
-	}
-}
-
-func (s *Server) dropTunnels(sess *serverSession) {
-	s.mu.Lock()
-	var drop []*tunnelBinding
-	for id, tb := range sess.tunnels {
-		drop = append(drop, tb)
-		delete(sess.tunnels, id)
-		delete(s.tunnels, id)
-	}
-	var pend []*pendingVisitor
-	for req, p := range s.pending {
-		if p.tunnel.sess == sess {
-			pend = append(pend, p)
-			delete(s.pending, req)
-		}
-	}
-	s.mu.Unlock()
-	for _, tb := range drop {
-		s.closeTunnel(tb)
-	}
-	for _, p := range pend {
-		_ = p.conn.Close()
-	}
-}
-
-func (s *Server) closeTunnel(tb *tunnelBinding) {
-	s.mu.Lock()
-	for _, pb := range tb.ports {
-		if pb.tcpLn != nil {
-			_ = pb.tcpLn.Close()
-		}
-		if pb.udpConn != nil {
-			_ = pb.udpConn.Close()
-		}
-		delete(s.usedPorts, pb.port)
-		delete(s.byTag, pb.tag)
-	}
-	s.mu.Unlock()
-}
-
-func (s *Server) removeClient(sess *serverSession) {
-	s.mu.Lock()
-	if _, ok := s.clients[sess.id]; !ok {
-		s.mu.Unlock()
-		return
-	}
-	delete(s.clients, sess.id)
-	delete(s.bySession, sess.sessionID)
-	s.mu.Unlock()
-	s.dropTunnels(sess)
-	sess.close()
-	s.logf("客户端 %s 已断开", sess.id)
-}
-
-func (s *Server) sessionByID(id uint64) *serverSession {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.bySession[id]
-}
-
-func (s *Server) acceptVisitorTCP(pb *portBinding) {
-	defer s.guard()
-	for {
-		vc, err := pb.tcpLn.Accept()
-		if err != nil {
-			return
-		}
-		go s.handleVisitorTCP(pb, vc)
-	}
-}
-
-func (s *Server) handleVisitorTCP(pb *portBinding, vc net.Conn) {
-	sess := pb.tunnel.sess
-	if sess == nil {
-		_ = vc.Close()
-		return
-	}
-	// 全局并发访客上限：满载时直接关闭新连接而不是无限堆积 goroutine。
-	select {
-	case s.visitorSem <- struct{}{}:
-		defer func() { <-s.visitorSem }()
-	default:
-		_ = vc.Close()
-		return
-	}
-	reqID, err := proto.NewID()
-	if err != nil {
-		_ = vc.Close()
-		return
-	}
-	p := &pendingVisitor{conn: vc, tunnel: pb.tunnel, port: pb.port, ch: make(chan net.Conn, 1), at: time.Now()}
-	s.mu.Lock()
-	s.pending[reqID] = p
-	s.mu.Unlock()
-	if err := sess.send(&message{Type: msgOpen, ReqID: reqID, TunnelID: pb.tunnel.id, Port: pb.port}); err != nil {
-		s.removePending(reqID)
-		_ = vc.Close()
-		return
-	}
-	select {
-	case dc := <-p.ch:
-		pb.tunnel.conns.Add(1)
-		defer pb.tunnel.conns.Add(-1)
-		s.pipe(vc, dc, pb.tunnel)
-	case <-time.After(visitorTimeout):
-		s.removePending(reqID)
-		_ = vc.Close()
-	case <-sess.closed:
-		s.removePending(reqID)
-		_ = vc.Close()
-	case <-s.stop:
-		s.removePending(reqID)
-		_ = vc.Close()
-	}
-}
-
-func (s *Server) removePending(reqID string) {
-	s.mu.Lock()
-	delete(s.pending, reqID)
-	s.mu.Unlock()
-}
-
-func (s *Server) handleData(tc *tls.Conn, m *message) {
-	sess := s.sessionByID(m.SessionID)
-	if sess == nil {
-		_ = tc.Close()
-		return
-	}
-	fp, err := tlsutil.PeerFingerprint(tc.ConnectionState())
-	if err != nil || fp != sess.fp {
-		_ = tc.Close()
-		return
-	}
-	if m.ReqID == "" {
-		_ = tc.Close()
-		return
-	}
-	s.mu.Lock()
-	p := s.pending[m.ReqID]
-	delete(s.pending, m.ReqID)
-	s.mu.Unlock()
-	if p == nil {
-		_ = tc.Close()
-		return
-	}
-	select {
-	case p.ch <- tc:
-	default:
-		_ = tc.Close()
-	}
-}
-
-func closeWrite(c net.Conn) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-	}
-}
-
-// idleConn 在每次读写前刷新截止时间，用于回收长期无流量的访客隧道连接。
-type idleConn struct {
-	net.Conn
-	idle time.Duration
-}
-
-func (c idleConn) Read(p []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
-	return c.Conn.Read(p)
-}
-
-func (c idleConn) Write(p []byte) (int, error) {
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
-	return c.Conn.Write(p)
-}
-
-func (s *Server) pipe(visitor, data net.Conn, tb *tunnelBinding) {
-	visitor = idleConn{Conn: visitor, idle: visitorIdleTimeout}
-	data = idleConn{Conn: data, idle: visitorIdleTimeout}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		n, _ := io.Copy(data, visitor)
-		tb.bytesIn.Add(uint64(n))
-		closeWrite(data)
-	}()
-	go func() {
-		defer wg.Done()
-		n, _ := io.Copy(visitor, data)
-		tb.bytesOut.Add(uint64(n))
-		closeWrite(visitor)
-	}()
-	wg.Wait()
-	_ = visitor.Close()
-	_ = data.Close()
-}
-
-func (pb *portBinding) visitorID(src *net.UDPAddr) uint32 {
-	key := src.String()
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
-	if id, ok := pb.visitors[key]; ok {
-		pb.lastSeen[id] = time.Now().Unix()
-		return id
-	}
-	if len(pb.visitors) >= maxVisitorUDP {
-		// 淘汰最久未活动的会话
-		var oldest uint32
-		var oldestAt int64 = 1<<62 - 1
-		for id, t := range pb.lastSeen {
-			if t < oldestAt {
-				oldestAt, oldest = t, id
-			}
-		}
-		if oldest != 0 {
-			if addr := pb.byID[oldest]; addr != nil {
-				delete(pb.visitors, addr.String())
-			}
-			delete(pb.byID, oldest)
-			delete(pb.lastSeen, oldest)
-		}
-	}
-	pb.nextID++
-	id := pb.nextID
-	cp := *src
-	pb.visitors[key] = id
-	pb.byID[id] = &cp
-	pb.lastSeen[id] = time.Now().Unix()
-	return id
-}
-
-func (pb *portBinding) visitorAddr(id uint32) *net.UDPAddr {
-	pb.mu.Lock()
-	defer pb.mu.Unlock()
-	return pb.byID[id]
-}
-
-func (s *Server) udpVisitorLoop(pb *portBinding) {
-	defer s.guard()
-	buf := make([]byte, 65535)
-	for {
-		n, src, err := pb.udpConn.ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		sess := pb.tunnel.sess
-		if sess == nil || sess.udpFrag == nil {
-			continue
-		}
-		id := pb.visitorID(src)
-		pkt := make([]byte, 8+n)
-		binary.BigEndian.PutUint32(pkt[0:], pb.tag)
-		binary.BigEndian.PutUint32(pkt[4:], id)
-		copy(pkt[8:], buf[:n])
-		if err := sess.udpFrag.Send(pkt); err != nil {
-			continue
-		}
-		pb.tunnel.bytesIn.Add(uint64(n))
-	}
-}
-
-// serverUDPEndpoint 把服务端共享 UDP 套接字适配为单个客户端会话的端点。
-type serverUDPEndpoint struct {
-	s    *Server
-	sess *serverSession
-}
-
-func (e *serverUDPEndpoint) SendPacket(p []byte) error {
-	addr := e.sess.udpAddr.Load()
-	if addr == nil {
-		return errors.New("客户端 UDP 地址未知")
-	}
-	buf := make([]byte, 9+len(p))
-	buf[0] = 'U'
-	binary.BigEndian.PutUint64(buf[1:], e.sess.sessionID)
-	copy(buf[9:], p)
-	_, err := e.s.udpSock.WriteToUDP(buf, addr)
-	return err
-}
-
-func (e *serverUDPEndpoint) ReadPacket(buf []byte, deadline time.Time) (int, error) {
-	d := time.Until(deadline)
-	if d <= 0 {
-		select {
-		case p := <-e.sess.udpQ:
-			return copy(buf, p), nil
-		default:
-			return 0, netx.ErrTimeout
-		}
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case p := <-e.sess.udpQ:
-		return copy(buf, p), nil
-	case <-t.C:
-		return 0, netx.ErrTimeout
-	case <-e.sess.closed:
-		return 0, io.EOF
-	}
-}
-
-func (s *Server) udpLoop(conn *net.UDPConn) {
-	defer s.guard()
-	buf := make([]byte, 2048)
-	for {
-		n, from, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		if n < 9 || buf[0] != 'U' {
-			continue
-		}
-		sid := binary.BigEndian.Uint64(buf[1:9])
-		sess := s.sessionByID(sid)
-		if sess == nil {
-			continue
-		}
-		cp := *from
-		sess.udpAddr.Store(&cp)
-		pkt := make([]byte, n-9)
-		copy(pkt, buf[9:n])
-		select {
-		case sess.udpQ <- pkt:
-		default:
-		}
-	}
-}
-
-func (s *Server) udpSessionLoop(sess *serverSession) {
-	defer s.guard()
-	for {
-		if sess.udpFrag == nil {
-			return
-		}
-		pkt, err := sess.udpFrag.Recv(time.Second)
-		if err != nil {
-			if errors.Is(err, netx.ErrTimeout) {
-				select {
-				case <-sess.closed:
-					return
-				default:
-					continue
-				}
-			}
-			return
-		}
-		if len(pkt) < 8 {
-			continue
-		}
-		tag := binary.BigEndian.Uint32(pkt[:4])
-		id := binary.BigEndian.Uint32(pkt[4:8])
-		s.mu.Lock()
-		pb := s.byTag[tag]
-		s.mu.Unlock()
-		if pb == nil {
-			continue
-		}
-		addr := pb.visitorAddr(id)
-		if addr == nil {
-			continue
-		}
-		if _, err := pb.udpConn.WriteToUDP(pkt[8:], addr); err != nil {
-			continue
-		}
-		pb.tunnel.bytesOut.Add(uint64(len(pkt) - 8))
-	}
 }
 
 // pendingStats 是一条待推送的统计快照：隧道列表必须在持有 s.mu 时快照完成，
@@ -1250,7 +745,7 @@ func (s *Server) pushStats() {
 }
 
 func (s *Server) statsLoop() {
-	t := time.NewTicker(3 * time.Second)
+	t := time.NewTicker(HistoryInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -1258,12 +753,40 @@ func (s *Server) statsLoop() {
 			return
 		case <-t.C:
 			s.pushStats()
+			s.recordHistory()
 			s.setStatus(func(st *ServerStatus) {
 				st.Running = true
 				st.PublicIP = s.cfg.PublicIP
 			})
 		}
 	}
+}
+
+// recordHistory 记录一次连接数/流量采样（受 s.mu 保护），保留最近 historyMax 个点。
+// statsLoop 每 3 秒调用一次，默认保留约 3 分钟历史供界面绘制趋势。
+func (s *Server) recordHistory() {
+	s.mu.Lock()
+	var conns int64
+	var in, out uint64
+	for _, sess := range s.clients {
+		for _, tb := range sess.tunnels {
+			conns += tb.conns.Load()
+			in += tb.bytesIn.Load()
+			out += tb.bytesOut.Load()
+		}
+	}
+	pt := HistoryPoint{
+		Time:     time.Now().Unix(),
+		Conns:    conns,
+		Clients:  len(s.clients),
+		BytesIn:  in,
+		BytesOut: out,
+	}
+	s.history = append(s.history, pt)
+	if len(s.history) > historyMax {
+		s.history = append([]HistoryPoint(nil), s.history[len(s.history)-historyMax:]...)
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) pendingLoop() {
@@ -1278,7 +801,7 @@ func (s *Server) pendingLoop() {
 			var stale []*pendingVisitor
 			s.mu.Lock()
 			for req, p := range s.pending {
-				if now.Sub(p.at) > visitorTimeout+3*time.Second {
+				if now.Sub(p.at) > s.lim.VisitorTimeout+3*time.Second {
 					stale = append(stale, p)
 					delete(s.pending, req)
 				}

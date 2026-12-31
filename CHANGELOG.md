@@ -3,7 +3,51 @@
 本项目的所有重要变更都会记录在此文件中。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
-版本号格式为 `大版本.UI版本.小版本`（如 `1.0.002`：1 = 大版本，0 = UI 版本，002 = 小版本）。
+版本号格式为 `大版本.UI版本.小版本`（如 `1.0.2`：1 = 大版本，0 = UI 版本，2 = 小版本）。
+
+## [1.0.2] - 2026-12-31
+
+### Added
+
+- **中转运行限制配置化（M-10）**：`config.json` 的 `server` 节点新增 `maxClients`、`maxPortsPerTunnel`、
+  `maxVisitorUDP`、`maxVisitorTCP`、`handshakeTimeoutSec`、`visitorTimeoutSec`、`visitorIdleSec`、
+  `udpPacketsPerSec`、`udpBurst`，越界值自动收敛；无界面服务端新增对应 `-max-clients`、`-max-ports-per-tunnel`、
+  `-max-visitor-udp`、`-max-visitor-tcp`、`-handshake-timeout`、`-visitor-timeout`、`-visitor-idle`、`-udp-rate`、
+  `-udp-burst` 命令行覆盖项（仅显式传入时生效）。
+- **中转连接数与流量历史（M-10）**：服务端与客户端每 3 秒采样一次、保留最近 60 个点（约 3 分钟），
+  通过 `relayServer.history` / `relayClient.history` 下发；中转面板新增连接数与吞吐速率趋势折线。
+- **本地管理 API：运行限制与历史趋势**：新增 `GET/POST/DELETE /api/relay/limits`
+  （读取配置值/生效值/默认值/字段规格，增量更新并严格校验范围，恢复默认）与
+  `GET /api/relay/history?limit=N`（查询中转服务端/客户端历史采样）。
+  运行限制抽为可复用的 `config.ServerLimits`（内嵌平铺，支持 `Values/Validate/Normalize/GetLimit/SetLimit`
+  与 `config.ServerLimitSpecs` 元数据），`relay.LimitsFromConfig` / `ToConfig` 负责秒级配置与运行时限制互转，
+  `Server.Limits()` 返回实际生效值；桌面端与无界面服务端共用同一转换实现。
+
+### Fixed
+
+- 修复中转服务端 `pushStats` 与隧道登记/注销并发读写 `sess.tunnels` 导致的进程级崩溃（现持锁快照、锁外发送）。
+- 修复前后端"一对多"契约不一致：共享端支持同码最多 8 台、`peers/peerCount`、多回执按指纹去重、
+  过期不踢在线设备；前端回执输入区在 P2P 共享启动后常驻、关闭隧道才隐藏。
+- 修复停止状态回弹/误报错误、UDP 大包（>1292 字节）静默丢弃、中转端口范围 UDP 忽略端口偏移、
+  中转客户端 TOFU 指纹未落盘、访客 TCP 无上限/无空闲回收等问题。
+- 修复 mux 流控窗口语义错误（信用增量）、单流超限误关整条连接、写阻塞无超时；AEAD 发送串行化保证有序。
+- 修复前端 `computeStatus` 错误态不可达、1 秒轮询全量重建列表闪烁、刷新复用旧状态、面板切换丢失表单草稿、
+  日志清空无确认与导出失败无提示、后端离线无引导、模态框/抽屉无焦点陷阱、choiceGroup 无方向键、
+  共享端准备阶段无进度反馈，并新增"重新生成连接码"快捷入口。
+- 修复配置/校验隐患：非法 `localHost` 不再静默改回环地址；共享启动不再静默覆盖隧道预设；
+  `ValidHost` 改为 DNS 标签校验；中转服务端清洗客户端上报的隧道名并拒绝非法 ID；
+  日志轮转/写入失败降级内存并告警；Windows 下日志清空失败；请求体拒绝尾随 JSON。
+- 安全加固：管理接口校验 Host（抗 DNS rebinding）、状态嵌套响应移除明文服务端令牌、
+  日志脱敏支持 JSON/URL/引号值、中转 UDP 来源 IP 校验、单会话 UDP 入站限速与丢弃计数、
+  中转发送失败与 P2P 转发异常可观测。
+
+### Changed
+
+- 拆分 `internal/app/api.go`、`internal/relay/server.go`、`internal/p2p/{share,session,access}.go` 为职责清晰的小文件；
+  重构 `addTunnel` 不再持锁监听端口；清理未引用导出/死分支/前端未用样式与图标。
+- 抽取 `internal/authtoken`、`netx.Pipe`、`netx.VisitorTable`、`config.DefaultSTUN`，消除令牌材料、
+  双向转发、访客映射与默认 STUN 的重复实现。
+- 中转服务端 `ListenHost` 改为尊重配置（默认 `0.0.0.0`）；`-listen` 与服务端端口参数增加合法性校验。
 
 ## [1.0.002] - 2026-12-30
 

@@ -27,6 +27,10 @@ import (
 
 const alpn = "hq-iplauncher/1"
 
+// ErrPinMismatch 表示对端证书指纹与固定值不一致：连接码可能被篡改，
+// 或对端已重新生成过身份。调用方应使用 errors.Is 判定，不要匹配错误文本。
+var ErrPinMismatch = errors.New("对端证书指纹不匹配，连接被拒绝")
+
 // Identity 是进程内的一次性自签名身份。
 type Identity struct {
 	Cert        tls.Certificate
@@ -148,7 +152,7 @@ func checkPin(rawCerts [][]byte, pin [32]byte, verify func([32]byte) error) erro
 	}
 	sum := sha256.Sum256(rawCerts[0])
 	if pin != ([32]byte{}) && subtle.ConstantTimeCompare(sum[:], pin[:]) != 1 {
-		return errors.New("对端证书指纹不匹配，连接被拒绝")
+		return ErrPinMismatch
 	}
 	if verify != nil {
 		return verify(sum)

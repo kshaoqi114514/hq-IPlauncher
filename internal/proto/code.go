@@ -187,14 +187,3 @@ func (c *Code) PinnedPSK() ([]byte, error) {
 	}
 	return psk, nil
 }
-
-// CandidateAddrs 按网络类型过滤候选地址。
-func (c *Code) CandidateAddrs(network string) []string {
-	out := make([]string, 0, len(c.Cand))
-	for _, cd := range c.Cand {
-		if cd.Net == network {
-			out = append(out, cd.Addr)
-		}
-	}
-	return out
-}

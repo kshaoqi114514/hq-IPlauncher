@@ -4,13 +4,11 @@ package nat
 
 import (
 	"context"
-	"errors"
+	"hqip/internal/stun"
 	"net"
 	"net/netip"
 	"strings"
 	"time"
-
-	"hqip/internal/stun"
 )
 
 // Kind 是 NAT 类型。
@@ -63,26 +61,6 @@ type Report struct {
 // DirectPossible 表示该类型是否可能完成 UDP 打洞。
 func (r Report) DirectPossible() bool {
 	return r.Kind == None || r.Kind == NAT1 || r.Kind == NAT2 || r.Kind == NAT3
-}
-
-func publicIP(servers []string) (netip.Addr, bool) {
-	for _, s := range servers {
-		host := s
-		if h, _, err := net.SplitHostPort(s); err == nil {
-			host = h
-		}
-		if addr, err := netip.ParseAddr(host); err == nil {
-			return addr, true
-		}
-		ips, err := net.LookupIP(host)
-		if err != nil || len(ips) == 0 {
-			continue
-		}
-		if a, ok := netip.AddrFromSlice(ips[0]); ok {
-			return a.Unmap(), true
-		}
-	}
-	return netip.Addr{}, false
 }
 
 // serverEndpoint 解析 STUN 服务器的真实地址，用于校验 CHANGE-REQUEST 是否生效。
@@ -241,9 +219,6 @@ func (r Report) Describe() string {
 	return s
 }
 
-// IsSymmetric 判断是否对称 NAT。
-func (r Report) IsSymmetric() bool { return r.Kind == NAT4 }
-
 // ParseKind 将字符串转回 Kind，用于连接码解析。
 func ParseKind(s string) Kind {
 	switch strings.ToUpper(strings.TrimSpace(s)) {
@@ -261,6 +236,3 @@ func ParseKind(s string) Kind {
 		return Unknown
 	}
 }
-
-// ErrNoSTUN 表示没有可用的 STUN 服务器。
-var ErrNoSTUN = errors.New("没有可用的 STUN 服务器")

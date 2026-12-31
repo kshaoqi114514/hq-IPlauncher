@@ -5,22 +5,18 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
-	"io"
+	"hqip/internal/aeadchan"
+	"hqip/internal/config"
+	"hqip/internal/frag"
+	"hqip/internal/logx"
+	"hqip/internal/proto"
+	"hqip/internal/tlsutil"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"hqip/internal/aeadchan"
-	"hqip/internal/config"
-	"hqip/internal/frag"
-	"hqip/internal/logx"
-	"hqip/internal/netx"
-	"hqip/internal/proto"
-	"hqip/internal/tlsutil"
 )
 
 // ClientConfig 是中转客户端配置。
@@ -52,16 +48,17 @@ type TunnelView struct {
 
 // ClientStatus 是中转客户端状态。
 type ClientStatus struct {
-	Running   bool         `json:"running"`
-	Phase     string       `json:"phase"`
-	Message   string       `json:"message"`
-	Error     string       `json:"error"`
-	Server    string       `json:"server"`
-	ServerFP  string       `json:"serverFP"`
-	ClientID  string       `json:"clientID"`
-	PublicIP  string       `json:"publicIP"`
-	Tunnels   []TunnelView `json:"tunnels"`
-	UpdatedAt string       `json:"updatedAt"`
+	Running   bool           `json:"running"`
+	Phase     string         `json:"phase"`
+	Message   string         `json:"message"`
+	Error     string         `json:"error"`
+	Server    string         `json:"server"`
+	ServerFP  string         `json:"serverFP"`
+	ClientID  string         `json:"clientID"`
+	PublicIP  string         `json:"publicIP"`
+	Tunnels   []TunnelView   `json:"tunnels"`
+	UpdatedAt string         `json:"updatedAt"`
+	History   []HistoryPoint `json:"history,omitempty"`
 }
 
 type clientTunnel struct {
@@ -73,19 +70,6 @@ type clientTunnel struct {
 	remoteStart int
 	remoteEnd   int
 	ports       []PortMap
-}
-
-type clientUDPConn struct {
-	conn *net.UDPConn
-	tag  uint32
-	id   uint32
-}
-
-// udpRoute 是一个 UDP 外网标签到本机目标端口的映射。
-// 端口范围隧道中每个外网端口对应不同标签与本机端口，不能统一落到起始端口。
-type udpRoute struct {
-	tunnel    *clientTunnel
-	localPort int
 }
 
 type clientSession struct {
@@ -134,6 +118,7 @@ type Client struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan struct{}
+	history  []HistoryPoint // 受 mu 保护
 }
 
 // NewClient 创建中转客户端。
@@ -187,17 +172,9 @@ func (c *Client) setStatus(f func(*ClientStatus)) {
 func (c *Client) Status() ClientStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.status
-}
-
-// ServerFingerprint 返回最近一次观察到的服务端证书指纹。
-func (c *Client) ServerFingerprint() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.hasFP {
-		return ""
-	}
-	return tlsutil.IdentityFPHex(c.obsFP)
+	st := c.status
+	st.History = append([]HistoryPoint(nil), c.status.History...)
+	return st
 }
 
 func (c *Client) logf(format string, args ...any) {
@@ -494,16 +471,15 @@ func (c *Client) session(ctx context.Context) error {
 		st.PublicIP = sess.publicIP
 		st.Tunnels = views
 		st.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+		// 新会话的统计计数从 0 开始，清空旧会话历史避免趋势曲线出现虚假断崖。
+		c.history = nil
+		st.History = nil
 	})
 	c.logf("已连接到中转服务端 %s，登记隧道 %d 条", addr, len(byID))
 
 	go c.pingLoop(sess)
 	go c.udpLoop(sess)
 	return c.serveControl(sess)
-}
-
-func randRead(b []byte) (int, error) {
-	return rand.Read(b)
 }
 
 func (c *Client) serveControl(sess *clientSession) error {
@@ -561,280 +537,23 @@ func (c *Client) applyStats(m *message) {
 		}
 	}
 	c.status.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+	// 记录趋势采样（与服务端 3 秒统计同频），保留最近 historyMax 个点。
+	var conns int64
+	var in, out uint64
+	for _, v := range c.status.Tunnels {
+		conns += v.Conns
+		in += v.BytesIn
+		out += v.BytesOut
+	}
+	c.history = append(c.history, HistoryPoint{Time: time.Now().Unix(), Conns: conns, BytesIn: in, BytesOut: out})
+	if len(c.history) > historyMax {
+		c.history = append([]HistoryPoint(nil), c.history[len(c.history)-historyMax:]...)
+	}
+	// 拷贝一份给状态快照，避免后续 append 复用底层数组时与旧快照互相影响。
+	c.status.History = append([]HistoryPoint(nil), c.history...)
 	st := c.status
 	c.mu.Unlock()
 	if c.cfg.OnUpdate != nil {
 		c.cfg.OnUpdate(st)
 	}
-}
-
-func (c *Client) handleOpen(sess *clientSession, m *message) {
-	t := sess.tunnels[m.TunnelID]
-	if t == nil {
-		return
-	}
-	// 外网端口必须落在登记时声明的 [remoteStart, remoteEnd] 内，
-	// 防止被控服务端用越界端口让客户端连接范围外的本机服务。
-	localPort, ok := udpLocalPort(t.remoteStart, t.remoteEnd, t.localPort, m.Port)
-	if !ok {
-		c.logf("服务端请求的外网端口 %d 超出隧道范围 %d-%d", m.Port, t.remoteStart, t.remoteEnd)
-		return
-	}
-	target := net.JoinHostPort(t.localHost, strconv.Itoa(localPort))
-	svc, err := net.DialTimeout("tcp", target, 5*time.Second)
-	if err != nil {
-		c.logf("无法连接本机服务 %s：%v", target, err)
-		return
-	}
-	dc, err := c.dialData(sess, m)
-	if err != nil {
-		_ = svc.Close()
-		c.logf("数据通道建立失败：%v", err)
-		return
-	}
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(dc, svc)
-		closeWrite(dc)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(svc, dc)
-		closeWrite(svc)
-	}()
-	wg.Wait()
-	_ = svc.Close()
-	_ = dc.Close()
-}
-
-// dialData 优先使用独立数据端口，失败时回退到控制端口（服务端按首帧区分）。
-func (c *Client) dialData(sess *clientSession, m *message) (net.Conn, error) {
-	host := c.cfg.ServerAddr
-	candidates := []string{
-		net.JoinHostPort(host, strconv.Itoa(sess.dataPort)),
-		net.JoinHostPort(host, strconv.Itoa(c.cfg.ControlPort)),
-	}
-	var lastErr error = errors.New("数据通道不可用")
-	seen := map[string]bool{}
-	for _, addr := range candidates {
-		if seen[addr] {
-			continue
-		}
-		seen[addr] = true
-		raw, err := net.DialTimeout("tcp", addr, 3*time.Second)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		tc := tls.Client(raw, c.tlsConfig())
-		_ = tc.SetDeadline(time.Now().Add(6 * time.Second))
-		if err := tc.Handshake(); err != nil {
-			_ = raw.Close()
-			lastErr = err
-			continue
-		}
-		_ = tc.SetDeadline(time.Time{})
-		msg := &message{Type: msgDataHello, SessionID: sess.sessionID, ReqID: m.ReqID, TunnelID: m.TunnelID}
-		if err := proto.WriteJSON(tc, msg); err != nil {
-			_ = tc.Close()
-			lastErr = err
-			continue
-		}
-		return tc, nil
-	}
-	return nil, lastErr
-}
-
-func (c *Client) startUDP(sess *clientSession, kp *aeadchan.KeyPair, nonce []byte, welcome *message) error {
-	serverPub, err := base64.RawURLEncoding.DecodeString(welcome.ServerKey)
-	if err != nil || len(serverPub) != 32 {
-		return errors.New("服务端公钥不合法")
-	}
-	serverNonce, err := base64.RawURLEncoding.DecodeString(welcome.ServerNonce)
-	if err != nil || len(serverNonce) != 16 {
-		return errors.New("服务端 nonce 不合法")
-	}
-	secret, err := kp.Shared(serverPub)
-	if err != nil {
-		return err
-	}
-	salt := append(append([]byte{}, nonce...), serverNonce...)
-	c2s, err := aeadchan.DeriveKey(secret, salt, "hq-iplauncher/relay/c2s")
-	if err != nil {
-		return err
-	}
-	s2c, err := aeadchan.DeriveKey(secret, salt, "hq-iplauncher/relay/s2c")
-	if err != nil {
-		return err
-	}
-	addr := net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(sess.dataPort))
-	ua, err := net.ResolveUDPAddr("udp4", addr)
-	if err != nil {
-		return err
-	}
-	conn, err := net.DialUDP("udp4", nil, ua)
-	if err != nil {
-		return err
-	}
-	ep := &clientUDPEndpoint{conn: conn, sid: sess.sessionID}
-	ch, err := aeadchan.NewChannel(ep, c2s, s2c)
-	if err != nil {
-		_ = conn.Close()
-		return err
-	}
-	sess.udp = ch
-	sess.udpFrag = frag.New(relayChanTransport{ch: ch}, aeadchan.MaxPlaintext)
-	sess.udpConn = conn
-	go func() {
-		t := time.NewTicker(15 * time.Second)
-		defer t.Stop()
-		_ = ch.Send(nil)
-		for {
-			select {
-			case <-sess.closed:
-				return
-			case <-t.C:
-				if err := ch.Send(nil); err != nil {
-					return
-				}
-			}
-		}
-	}()
-	return nil
-}
-
-type clientUDPEndpoint struct {
-	conn *net.UDPConn
-	sid  uint64
-}
-
-func (e *clientUDPEndpoint) SendPacket(p []byte) error {
-	buf := make([]byte, 9+len(p))
-	buf[0] = 'U'
-	binary.BigEndian.PutUint64(buf[1:], e.sid)
-	copy(buf[9:], p)
-	_, err := e.conn.Write(buf)
-	return err
-}
-
-func (e *clientUDPEndpoint) ReadPacket(buf []byte, deadline time.Time) (int, error) {
-	_ = e.conn.SetReadDeadline(deadline)
-	tmp := make([]byte, 2048)
-	for {
-		n, err := e.conn.Read(tmp)
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return 0, netx.ErrTimeout
-			}
-			return 0, err
-		}
-		if n < 9 || tmp[0] != 'U' || binary.BigEndian.Uint64(tmp[1:9]) != e.sid {
-			continue
-		}
-		return copy(buf, tmp[9:n]), nil
-	}
-}
-
-func (c *Client) udpLoop(sess *clientSession) {
-	defer c.guard()
-	if sess.udpFrag == nil {
-		return
-	}
-	type key struct {
-		tag uint32
-		id  uint32
-	}
-	conns := make(map[key]*clientUDPConn)
-	var mu sync.Mutex
-	for {
-		pkt, err := sess.udpFrag.Recv(time.Second)
-		if err != nil {
-			if errors.Is(err, netx.ErrTimeout) {
-				select {
-				case <-sess.closed:
-					return
-				default:
-					continue
-				}
-			}
-			return
-		}
-		if len(pkt) < 8 {
-			continue
-		}
-		tag := binary.BigEndian.Uint32(pkt[:4])
-		id := binary.BigEndian.Uint32(pkt[4:8])
-		k := key{tag: tag, id: id}
-		mu.Lock()
-		uc := conns[k]
-		if uc == nil {
-			route, ok := sess.byTag[tag]
-			if !ok || route.tunnel == nil {
-				mu.Unlock()
-				continue
-			}
-			target := net.JoinHostPort(route.tunnel.localHost, strconv.Itoa(route.localPort))
-			raddr, err := net.ResolveUDPAddr("udp", target)
-			if err != nil {
-				mu.Unlock()
-				continue
-			}
-			conn, err := net.DialUDP("udp", nil, raddr)
-			if err != nil {
-				mu.Unlock()
-				continue
-			}
-			uc = &clientUDPConn{conn: conn, tag: tag, id: id}
-			conns[k] = uc
-			go func(k key, uc *clientUDPConn) {
-				buf := make([]byte, 65535)
-				for {
-					_ = uc.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-					n, err := uc.conn.Read(buf)
-					if err != nil {
-						break
-					}
-					out := make([]byte, 8+n)
-					binary.BigEndian.PutUint32(out[0:], uc.tag)
-					binary.BigEndian.PutUint32(out[4:], uc.id)
-					copy(out[8:], buf[:n])
-					if err := sess.udpFrag.Send(out); err != nil {
-						break
-					}
-				}
-				mu.Lock()
-				delete(conns, k)
-				mu.Unlock()
-				_ = uc.conn.Close()
-			}(k, uc)
-		}
-		mu.Unlock()
-		_, _ = uc.conn.Write(pkt[8:])
-	}
-}
-
-// udpLocalPort 按端口偏移把外网端口换算成本机端口：
-// 外网端口必须落在 [remoteStart, remoteEnd] 内，且换算结果必须在合法端口范围内。
-func udpLocalPort(remoteStart, remoteEnd, localPort, external int) (int, bool) {
-	if external < remoteStart || external > remoteEnd {
-		return 0, false
-	}
-	port := localPort + (external - remoteStart)
-	if port < 1 || port > 65535 {
-		return 0, false
-	}
-	return port, true
-}
-
-// relayChanTransport 把 aeadchan.Channel 适配为 frag.Transport。
-type relayChanTransport struct {
-	ch *aeadchan.Channel
-}
-
-func (t relayChanTransport) Send(p []byte) error { return t.ch.Send(p) }
-
-func (t relayChanTransport) Recv(timeout time.Duration) ([]byte, error) {
-	return t.ch.Recv(time.Now().Add(timeout))
 }

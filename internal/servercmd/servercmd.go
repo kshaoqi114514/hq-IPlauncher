@@ -3,25 +3,20 @@ package servercmd
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
-	"time"
-
+	"hqip/internal/authtoken"
 	"hqip/internal/config"
 	"hqip/internal/logx"
 	"hqip/internal/proto"
 	"hqip/internal/relay"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 )
 
 // Run 解析参数并运行中转服务端，直到收到退出信号。
@@ -37,9 +32,21 @@ func Run(args []string) error {
 	portEnd := fs.Int("port-end", 25565, "隧道外网端口范围结束")
 	cfgPath := fs.String("config", "", "配置文件路径（默认 配置目录/server.json）")
 	stunList := fs.String("stun", "", "STUN 服务器列表，逗号分隔")
+	// 运行限制覆盖项（仅在显式传入时覆盖配置文件中的对应值）。
+	maxClients := fs.Int("max-clients", 0, "最大在线客户端数（1-1024，0 表示用配置文件/默认值）")
+	maxPorts := fs.Int("max-ports-per-tunnel", 0, "单隧道最大端口数（1-1024，0 表示用配置文件/默认值）")
+	maxVisitorUDP := fs.Int("max-visitor-udp", 0, "每外网端口 UDP 访客映射上限（0 表示用配置文件/默认值）")
+	maxVisitorTCP := fs.Int("max-visitor-tcp", 0, "访客 TCP 并发上限（0 表示用配置文件/默认值）")
+	handshakeTimeout := fs.Duration("handshake-timeout", 0, "握手超时时间（如 10s，0 表示用配置文件/默认值）")
+	visitorTimeout := fs.Duration("visitor-timeout", 0, "等待客户端建立数据通道超时（如 12s）")
+	visitorIdle := fs.Duration("visitor-idle", 0, "访客空闲连接回收时间（如 10m）")
+	udpRate := fs.Int("udp-rate", 0, "单会话 UDP 入站限速（包/秒，0 表示用配置文件/默认值）")
+	udpBurst := fs.Int("udp-burst", 0, "单会话 UDP 突发额度（0 表示用配置文件/默认值）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	dir, err := config.EnsureDir()
 	if err != nil {
@@ -60,7 +67,47 @@ func Run(args []string) error {
 		return errors.New("配置文件解析失败：" + err.Error())
 	}
 
-	cfg.Server.ListenHost = strings.TrimSpace(*listen)
+	listenHost := strings.TrimSpace(*listen)
+	if listenHost == "" || !proto.ValidHost(listenHost) {
+		return errors.New("监听地址不合法")
+	}
+	if explicit["max-clients"] {
+		cfg.Server.MaxClients = *maxClients
+	}
+	if explicit["max-ports-per-tunnel"] {
+		cfg.Server.MaxPortsPerTunnel = *maxPorts
+	}
+	if explicit["max-visitor-udp"] {
+		cfg.Server.MaxVisitorUDP = *maxVisitorUDP
+	}
+	if explicit["max-visitor-tcp"] {
+		cfg.Server.MaxVisitorTCP = *maxVisitorTCP
+	}
+	if explicit["handshake-timeout"] {
+		if *handshakeTimeout < time.Second {
+			return errors.New("handshake-timeout 必须不小于 1s")
+		}
+		cfg.Server.HandshakeTimeoutSec = int(handshakeTimeout.Seconds())
+	}
+	if explicit["visitor-timeout"] {
+		if *visitorTimeout < time.Second {
+			return errors.New("visitor-timeout 必须不小于 1s")
+		}
+		cfg.Server.VisitorTimeoutSec = int(visitorTimeout.Seconds())
+	}
+	if explicit["visitor-idle"] {
+		if *visitorIdle < 10*time.Second {
+			return errors.New("visitor-idle 必须不小于 10s")
+		}
+		cfg.Server.VisitorIdleSec = int(visitorIdle.Seconds())
+	}
+	if explicit["udp-rate"] {
+		cfg.Server.UDPPacketsPerSec = *udpRate
+	}
+	if explicit["udp-burst"] {
+		cfg.Server.UDPBurst = *udpBurst
+	}
+	cfg.Server.ListenHost = listenHost
 	cfg.Server.ControlPort = *controlPort
 	cfg.Server.DataPort = *dataPort
 	cfg.Server.PortStart = *portStart
@@ -83,8 +130,13 @@ func Run(args []string) error {
 		}
 		cfg.STUN = servers
 	}
-	if cfg.Server.ControlPort < 100 || cfg.Server.DataPort < 100 {
+	if !proto.ValidPort(cfg.Server.ControlPort) || !proto.ValidPort(cfg.Server.DataPort) ||
+		cfg.Server.ControlPort < 100 || cfg.Server.DataPort < 100 {
 		return errors.New("控制端口与数据端口必须在 100-65535 之间")
+	}
+	if !proto.ValidPort(cfg.Server.PortStart) || !proto.ValidPort(cfg.Server.PortEnd) ||
+		cfg.Server.PortStart < 100 {
+		return errors.New("隧道端口范围必须在 100-65535 之间")
 	}
 	if cfg.Server.PortStart < 100 || cfg.Server.PortEnd > 65535 || cfg.Server.PortStart > cfg.Server.PortEnd {
 		return errors.New("隧道端口范围必须在 100-65535 之间")
@@ -93,7 +145,7 @@ func Run(args []string) error {
 		return errors.New("数据端口不能与控制端口相同")
 	}
 
-	hash, salt, shown, err := tokenMaterial(cfg, strings.TrimSpace(*token))
+	hash, salt, shown, err := authtoken.Material(&cfg.Server, strings.TrimSpace(*token))
 	if err != nil {
 		return err
 	}
@@ -114,6 +166,7 @@ func Run(args []string) error {
 		STUN:        cfg.STUN,
 		IdentityDir: dir,
 		Logger:      log,
+		Limits:      relay.LimitsFromConfig(cfg.Server.ServerLimits),
 	})
 	if err != nil {
 		return err
@@ -143,7 +196,7 @@ func Run(args []string) error {
 	fmt.Printf("  公网地址：%s\n", st.PublicIP)
 	fmt.Printf("  隧道端口池：%d-%d\n", st.PortStart, st.PortEnd)
 	fmt.Printf("  配置文件：%s\n", path)
-	if shown != "" {
+	if shown != "" && strings.TrimSpace(*token) == "" {
 		fmt.Println("------------------------------------------------------------")
 		fmt.Println("  访问令牌（本次自动生成，仅显示一次，请妥善保存）：")
 		fmt.Printf("  %s\n", shown)
@@ -194,64 +247,4 @@ func splitList(s string) []string {
 		out = append(out, p)
 	}
 	return out
-}
-
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return nil
-	}
-	return b
-}
-
-func randomToken(n int) string {
-	b := randomBytes(n)
-	if b == nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func hmacSHA(salt []byte, text string) []byte {
-	mac := hmac.New(sha256.New, salt)
-	mac.Write([]byte(text))
-	return mac.Sum(nil)
-}
-
-// tokenMaterial 优先使用已有哈希，其次使用传入令牌，最后自动生成。
-func tokenMaterial(cfg *config.Config, plain string) (hash, salt []byte, shown string, err error) {
-	if plain != "" {
-		if len(plain) < 8 {
-			return nil, nil, "", errors.New("访问令牌至少需要 8 个字符")
-		}
-		salt = randomBytes(32)
-		if salt == nil {
-			return nil, nil, "", errors.New("随机数生成失败")
-		}
-		hash = hmacSHA(salt, plain)
-		cfg.Server.TokenHash = base64.RawURLEncoding.EncodeToString(hash)
-		cfg.Server.TokenSalt = base64.RawURLEncoding.EncodeToString(salt)
-		return hash, salt, "", nil
-	}
-	if cfg.Server.TokenHash != "" && cfg.Server.TokenSalt != "" {
-		h, e1 := base64.RawURLEncoding.DecodeString(cfg.Server.TokenHash)
-		s, e2 := base64.RawURLEncoding.DecodeString(cfg.Server.TokenSalt)
-		if e1 == nil && e2 == nil && len(h) == 32 && len(s) == 32 {
-			return h, s, "", nil
-		}
-	}
-	plain = randomToken(32)
-	salt = randomBytes(32)
-	if plain == "" || salt == nil {
-		return nil, nil, "", errors.New("随机数生成失败")
-	}
-	hash = hmacSHA(salt, plain)
-	cfg.Server.TokenHash = base64.RawURLEncoding.EncodeToString(hash)
-	cfg.Server.TokenSalt = base64.RawURLEncoding.EncodeToString(salt)
-	return hash, salt, plain, nil
-}
-
-// FormatAddr 便于其它包复用地址格式化。
-func FormatAddr(host string, port int) string {
-	return host + ":" + strconv.Itoa(port)
 }

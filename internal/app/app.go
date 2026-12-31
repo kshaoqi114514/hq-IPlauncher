@@ -3,27 +3,20 @@ package app
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"hqip/internal/authtoken"
+	"hqip/internal/config"
+	"hqip/internal/logx"
+	"hqip/internal/p2p"
+	"hqip/internal/relay"
 	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
-
-	"hqip/internal/config"
-	"hqip/internal/logx"
-	"hqip/internal/p2p"
-	"hqip/internal/relay"
 )
 
 // App 是桌面端的编排核心。
@@ -38,7 +31,6 @@ type App struct {
 	active    string
 	busy      bool
 	message   string
-	lastErr   string
 	p2p       p2p.Status
 	serverSt  relay.ServerStatus
 	clientSt  relay.ClientStatus
@@ -71,6 +63,10 @@ type ServerView struct {
 	PortStart   int    `json:"portStart"`
 	PortEnd     int    `json:"portEnd"`
 	TokenSet    bool   `json:"tokenSet"`
+
+	// 运行限制（只读展示；修改请调用 /api/relay/limits 或编辑 config.json）。
+	// 匿名嵌入使 JSON 保持平铺字段，且与接口读写载荷共用同一类型。
+	config.ServerLimits
 }
 
 // State 是界面轮询的完整状态。
@@ -82,7 +78,6 @@ type State struct {
 	ActiveMode       string             `json:"activeMode"`
 	Busy             bool               `json:"busy"`
 	Message          string             `json:"message"`
-	Error            string             `json:"error"`
 	Theme            string             `json:"theme"`
 	Accent           string             `json:"accent"`
 	ConfigPath       string             `json:"configPath"`
@@ -129,7 +124,7 @@ func New(assets fs.FS) (*App, error) {
 		cfgPath: cfgPath,
 		assets:  assets,
 		log:     logx.New(dir),
-		csrf:    randomToken(24),
+		csrf:    authtoken.RandomToken(24),
 		quit:    make(chan struct{}),
 	}
 	a.log.SetEcho(nil)
@@ -153,28 +148,6 @@ func (a *App) Log() *logx.Logger { return a.log }
 // ConfigPath 返回配置文件路径。
 func (a *App) ConfigPath() string { return a.cfgPath }
 
-func randomToken(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return nil
-	}
-	return b
-}
-
-func hmacSHA(salt []byte, text string) []byte {
-	mac := hmac.New(sha256.New, salt)
-	mac.Write([]byte(text))
-	return mac.Sum(nil)
-}
-
 // StartUI 在 127.0.0.1 的随机端口启动本地管理界面。
 func (a *App) StartUI() (string, error) {
 	if a.assets == nil {
@@ -196,6 +169,8 @@ func (a *App) StartUI() (string, error) {
 	mux.HandleFunc("/api/relay/client/stop", a.handleStop)
 	mux.HandleFunc("/api/relay/server/start", a.handleRelayServerStart)
 	mux.HandleFunc("/api/relay/server/stop", a.handleStop)
+	mux.HandleFunc("/api/relay/limits", a.handleRelayLimits)
+	mux.HandleFunc("/api/relay/history", a.handleRelayHistory)
 	mux.HandleFunc("/api/stun", a.handleSTUN)
 	mux.HandleFunc("/api/logs", a.handleLogs)
 	mux.HandleFunc("/api/logs/export", a.handleLogExport)
@@ -247,9 +222,17 @@ func (a *App) Close() {
 		_ = a.http.Shutdown(ctx)
 		cancel()
 	}
-	_ = a.saveConfig()
+	a.saveConfigBestEffort("退出前保存配置")
 	a.log.Infof("hq-IPlauncher 已退出")
 	a.log.Close()
+}
+
+// saveConfigBestEffort 用于启动/退出等主流程：持久化失败不打断已生效的运行状态，
+// 但必须留下明确告警，提示用户重启后该设置可能丢失。
+func (a *App) saveConfigBestEffort(action string) {
+	if err := a.saveConfig(); err != nil {
+		a.log.Warnf("%s：配置未能持久化，重启后该设置可能丢失", action)
+	}
 }
 
 func (a *App) saveConfig() error {
@@ -293,7 +276,9 @@ func (a *App) setClient(st relay.ClientStatus) {
 	a.mu.Unlock()
 	if learned {
 		a.log.Infof("已记录并固定中转服务端证书指纹")
-		_ = a.saveConfig()
+		if err := a.saveConfig(); err != nil {
+			a.log.Warnf("中转服务端证书指纹未能落盘，重启后需要重新学习：%v", err)
+		}
 	}
 }
 
@@ -309,7 +294,6 @@ func (a *App) State() State {
 		ActiveMode:       a.active,
 		Busy:             a.busy,
 		Message:          a.message,
-		Error:            a.lastErr,
 		Theme:            a.cfg.Theme,
 		Accent:           a.cfg.Accent,
 		ConfigPath:       a.cfgPath,
@@ -343,46 +327,26 @@ func (a *App) State() State {
 		st.RelayClient = a.rc.Status()
 	}
 	st.ServerSettings = ServerView{
-		ListenHost:  a.cfg.Server.ListenHost,
-		PublicIP:    a.cfg.Server.PublicIP,
-		ControlPort: a.cfg.Server.ControlPort,
-		DataPort:    a.cfg.Server.DataPort,
-		PortStart:   a.cfg.Server.PortStart,
-		PortEnd:     a.cfg.Server.PortEnd,
-		TokenSet:    a.cfg.Server.TokenHash != "",
+		ListenHost:   a.cfg.Server.ListenHost,
+		PublicIP:     a.cfg.Server.PublicIP,
+		ControlPort:  a.cfg.Server.ControlPort,
+		DataPort:     a.cfg.Server.DataPort,
+		PortStart:    a.cfg.Server.PortStart,
+		PortEnd:      a.cfg.Server.PortEnd,
+		TokenSet:     a.cfg.Server.TokenHash != "",
+		ServerLimits: a.cfg.Server.ServerLimits,
 	}
 	if st.ServerToken == "" && a.rs != nil {
 		st.ServerToken = a.rs.Token()
 	}
+	// 明文服务端令牌仅通过一次性展示字段 ServerToken 下发，嵌套状态里不再重复暴露。
+	st.RelayServer.Token = ""
 	return st
 }
 
 // tokenMaterialLocked 解析或生成服务端令牌材料，调用方必须持有 a.mu。
 func (a *App) tokenMaterialLocked(plain string) (hash, salt []byte, shown string, err error) {
-	plain = strings.TrimSpace(plain)
-	if plain != "" {
-		if len(plain) < 8 {
-			return nil, nil, "", errors.New("访问令牌至少需要 8 个字符")
-		}
-		salt = randomBytes(32)
-		hash = hmacSHA(salt, plain)
-		a.cfg.Server.TokenHash = base64.RawURLEncoding.EncodeToString(hash)
-		a.cfg.Server.TokenSalt = base64.RawURLEncoding.EncodeToString(salt)
-		return hash, salt, plain, nil
-	}
-	if a.cfg.Server.TokenHash != "" && a.cfg.Server.TokenSalt != "" {
-		h, e1 := base64.RawURLEncoding.DecodeString(a.cfg.Server.TokenHash)
-		s, e2 := base64.RawURLEncoding.DecodeString(a.cfg.Server.TokenSalt)
-		if e1 == nil && e2 == nil && len(h) == 32 && len(s) == 32 {
-			return h, s, "", nil
-		}
-	}
-	plain = randomToken(32)
-	salt = randomBytes(32)
-	hash = hmacSHA(salt, plain)
-	a.cfg.Server.TokenHash = base64.RawURLEncoding.EncodeToString(hash)
-	a.cfg.Server.TokenSalt = base64.RawURLEncoding.EncodeToString(salt)
-	return hash, salt, plain, nil
+	return authtoken.Material(&a.cfg.Server, plain)
 }
 
 func (a *App) fail(active string, err error) {
@@ -391,7 +355,6 @@ func (a *App) fail(active string, err error) {
 		a.active = ""
 		a.busy = false
 	}
-	a.lastErr = err.Error()
 	a.mu.Unlock()
 	a.log.Errorf("%s 失败：%v", active, err)
 }
@@ -405,7 +368,6 @@ func (a *App) guard(where string) {
 			a.active = ""
 			a.busy = false
 		}
-		a.lastErr = "内部错误：" + fmt.Sprint(r)
 		a.mu.Unlock()
 	}
 }
@@ -439,5 +401,3 @@ func (a *App) stopAll() {
 		rsCancel()
 	}
 }
-
-func itoa(n int) string { return strconv.Itoa(n) }

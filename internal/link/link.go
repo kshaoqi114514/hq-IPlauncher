@@ -4,13 +4,12 @@ package link
 
 import (
 	"errors"
+	"hqip/internal/netx"
 	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"hqip/internal/netx"
 )
 
 // 分发魔数（每个数据报的首字节）。
@@ -46,7 +45,6 @@ type Mux struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	readDone  chan struct{}
-	lastRecv  atomic.Int64
 }
 
 // New 创建分发器；peer 为 nil 时忽略所有入站包。
@@ -68,19 +66,6 @@ func New(conn *net.UDPConn, peer *net.UDPAddr) *Mux {
 
 // SetPeer 设置（或切换）对端地址。
 func (m *Mux) SetPeer(addr *net.UDPAddr) { m.peer.Store(addr) }
-
-// Peer 返回当前对端地址。
-func (m *Mux) Peer() *net.UDPAddr {
-	p := m.peer.Load()
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	return &cp
-}
-
-// Conn 返回底层 UDP 套接字（仅供读取本地地址等只读用途）。
-func (m *Mux) Conn() *net.UDPConn { return m.conn }
 
 func (m *Mux) readLoop() {
 	defer close(m.readDone)
@@ -111,7 +96,6 @@ func (m *Mux) readLoop() {
 		if peer == nil || !sameAddr(peer, from) {
 			continue // 未认证来源，直接丢弃
 		}
-		m.lastRecv.Store(time.Now().UnixNano())
 		pkt := make([]byte, n-1)
 		copy(pkt, buf[1:n])
 		switch buf[0] {
@@ -233,15 +217,6 @@ func (e *Endpoint) ReadPacket(buf []byte, deadline time.Time) (int, error) {
 	}
 }
 
-// LastRecv 返回最后一次收到对端数据的时间。
-func (m *Mux) LastRecv() time.Time {
-	v := m.lastRecv.Load()
-	if v == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, v)
-}
-
 // Inbound 是 Router 收到的非加密控制报文（例如共享端的打洞报文）。
 type Inbound struct {
 	From *net.UDPAddr
@@ -351,7 +326,6 @@ func (r *Router) readLoop() {
 			if m == nil {
 				continue
 			}
-			m.lastRecv.Store(time.Now().UnixNano())
 			pkt := make([]byte, n-1)
 			copy(pkt, buf[1:n])
 			q := m.rudpQ

@@ -11,10 +11,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hqip/internal/netx"
 	"sync"
 	"time"
-
-	"hqip/internal/netx"
 )
 
 const (
@@ -182,12 +181,13 @@ func NewChannel(ep netx.PacketEndpoint, sendKey, recvKey []byte) (*Channel, erro
 }
 
 // Send 加密并发送一个数据报。
+// 序列号分配、加密与发送必须在同一临界区内完成：并发发送时若先分配的 seq 后发出，
+// 接收端 64 位防重放窗口可能把乱序到达的包当作过期包丢弃。
 func (ch *Channel) Send(p []byte) error {
 	ch.mu.Lock()
+	defer ch.mu.Unlock()
 	ch.seq++
-	seq := ch.seq
-	ch.mu.Unlock()
-	pkt, err := ch.send.Seal(seq, p)
+	pkt, err := ch.send.Seal(ch.seq, p)
 	if err != nil {
 		return err
 	}
@@ -212,20 +212,4 @@ func (ch *Channel) Recv(deadline time.Time) ([]byte, error) {
 		copy(out, pt)
 		return out, nil
 	}
-}
-
-// NewSessionKeys 由共享密钥派生双向密钥。
-func NewSessionKeys(secret, salt []byte) (sendA, recvA []byte, err error) {
-	if len(secret) == 0 {
-		return nil, nil, errors.New("共享密钥为空")
-	}
-	a, err := DeriveKey(secret, salt, "hq-iplauncher/dgram/a2b")
-	if err != nil {
-		return nil, nil, err
-	}
-	b, err := DeriveKey(secret, salt, "hq-iplauncher/dgram/b2a")
-	if err != nil {
-		return nil, nil, err
-	}
-	return a, b, nil
 }

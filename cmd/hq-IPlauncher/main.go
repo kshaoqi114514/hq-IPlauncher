@@ -3,6 +3,11 @@ package main
 
 import (
 	"flag"
+	"hqip/internal/app"
+	"hqip/internal/config"
+	"hqip/internal/servercmd"
+	"hqip/internal/uish"
+	"hqip/web"
 	"net/http"
 	"os"
 	"os/signal"
@@ -10,37 +15,58 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"hqip/internal/app"
-	"hqip/internal/config"
-	"hqip/internal/servercmd"
-	"hqip/internal/uish"
-	"hqip/web"
 )
 
 func main() {
-	serverMode := flag.Bool("server", false, "以无界面公网中转服务端模式运行")
-	noOpen := flag.Bool("no-open", false, "启动后不自动打开浏览器")
-	flag.Parse()
-
-	if *serverMode {
-		var rest []string
-		for _, a := range os.Args[1:] {
-			if a == "-server" || a == "--server" {
-				continue
-			}
-			rest = append(rest, a)
-		}
-		if err := servercmd.Run(rest); err != nil {
+	// 先识别 -server，再把剩余参数原样交给服务端 FlagSet 解析：
+	// 旧实现先做桌面端 flag.Parse()，带任何服务端参数（如 -control-port）都会直接报未知参数退出。
+	if isServerMode(os.Args[1:]) {
+		if err := servercmd.Run(serverArgs(os.Args[1:])); err != nil {
 			uish.MessageBox("hq-IPlauncher 服务端启动失败", err.Error())
 			os.Exit(1)
 		}
 		return
 	}
+	noOpen := flag.Bool("no-open", false, "启动后不自动打开浏览器")
+	// 兼容桌面模式下显式传入 -server=false 的情况。
+	_ = flag.Bool("server", false, "以无界面公网中转服务端模式运行")
+	flag.Parse()
 	if err := runDesktop(*noOpen); err != nil {
 		uish.MessageBox("hq-IPlauncher 启动失败", err.Error())
 		os.Exit(1)
 	}
+}
+
+// isServerMode 判断参数是否需要进入无界面服务端模式。
+func isServerMode(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-server", "--server", "-server=true", "--server=true":
+			return true
+		case "--":
+			return false
+		}
+	}
+	return false
+}
+
+// serverArgs 去掉桌面端专有参数，保留服务端 FlagSet 可识别的全部参数。
+func serverArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		switch {
+		case a == "-server" || a == "--server" || a == "-server=true" || a == "--server=true":
+			continue
+		case a == "-server=false" || a == "--server=false":
+			continue
+		case a == "-no-open" || a == "--no-open":
+			continue
+		case strings.HasPrefix(a, "-no-open=") || strings.HasPrefix(a, "--no-open="):
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func runDesktop(noOpen bool) error {
@@ -51,6 +77,7 @@ func runDesktop(noOpen bool) error {
 	// GUI 构建没有控制台，把运行时 panic 堆栈落盘，便于排查。
 	if f, ferr := os.OpenFile(filepath.Join(dir, "crash.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); ferr == nil {
 		os.Stderr = f
+		defer f.Close() // 退出时关闭句柄，避免桌面端长运行后泄漏文件描述符
 	}
 	lockPath := filepath.Join(dir, "runtime.lock")
 	if url := liveInstance(lockPath); url != "" {

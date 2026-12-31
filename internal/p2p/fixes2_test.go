@@ -3,13 +3,12 @@ package p2p
 import (
 	"context"
 	"encoding/binary"
+	"hqip/internal/proto"
 	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"hqip/internal/proto"
 )
 
 // captureDatagram 记录 visitorUDP 发出的数据报，供测试断言每个访客都被转发。
@@ -56,7 +55,7 @@ func TestVisitorUDPBeyond256Sources(t *testing.T) {
 		t.Fatal(err)
 	}
 	dg := &captureDatagram{}
-	v := newVisitorUDP(ln, dg)
+	v := newVisitorUDP(ln, dg, nil)
 	t.Cleanup(func() { _ = ln.Close() })
 
 	const total = 300
@@ -90,11 +89,8 @@ func TestVisitorUDPBeyond256Sources(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	v.mu.Lock()
-	bySrc, byID, last := len(v.bySrc), len(v.byID), len(v.last)
-	v.mu.Unlock()
-	if bySrc > maxVisitorUDP || byID > maxVisitorUDP || last > maxVisitorUDP {
-		t.Fatalf("访客映射表超过上限：bySrc=%d byID=%d last=%d", bySrc, byID, last)
+	if n := v.table.Len(); n > maxVisitorUDP {
+		t.Fatalf("访客映射表超过上限：%d > %d", n, maxVisitorUDP)
 	}
 
 	// 每个访客都应分到互不相同的会话 ID。
@@ -153,7 +149,7 @@ func TestServeTunnelUDPBeyond256Peers(t *testing.T) {
 	}()
 
 	dg := &chanDatagram{in: make(chan []byte, 8), out: make(chan []byte, 64)}
-	go serveTunnelUDP(dg, echo.LocalAddr().String(), true)
+	go serveTunnelUDP(dg, echo.LocalAddr().String(), true, nil)
 
 	const total = 270
 	for id := uint32(1); id <= total; id++ {

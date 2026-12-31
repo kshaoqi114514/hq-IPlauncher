@@ -19,6 +19,8 @@ const (
 	initialWindow   = 256 << 10
 	maxStreams      = 256
 	maxDatagrams    = 256
+	// writeTimeout 限制单帧写底层连接的阻塞时长，避免慢/死对端卡住整条复用连接。
+	writeTimeout = 10 * time.Second
 )
 
 const (
@@ -115,7 +117,14 @@ func (m *Conn) writeFrame(typ byte, id uint32, payload []byte) error {
 		return ErrClosed
 	default:
 	}
-	_, err := m.c.Write(buf)
+	// 底层连接支持写超时时强制设置截止时间，防止对端不读导致写协程永久阻塞。
+	if dw, ok := m.c.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = dw.SetWriteDeadline(time.Now().Add(writeTimeout))
+	}
+	n, err := m.c.Write(buf)
+	if err == nil && n != len(buf) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
@@ -163,24 +172,35 @@ func (m *Conn) dispatch(typ byte, id uint32, payload []byte) bool {
 	case frameOpen:
 		st := newStream(m, id)
 		m.mu.Lock()
-		if m.closed || len(m.streams) >= maxStreams {
+		if m.closed || len(m.streams) >= maxStreams || m.streams[id] != nil {
 			m.mu.Unlock()
-			return false
+			// 超限或重复 ID：只拒绝这一条子流，不牵连同一条连接上的其它流。
+			_ = m.writeFrame(frameClose, id, nil)
+			return true
 		}
 		m.streams[id] = st
 		m.mu.Unlock()
 		select {
 		case m.accept <- st:
 		default:
-			return false
+			// 待接受队列已满：拒绝新子流而不是关闭整条复用连接。
+			m.removeStream(id)
+			st.abort()
+			_ = m.writeFrame(frameClose, id, nil)
+			return true
 		}
-		if len(payload) > 0 {
-			st.push(payload)
+		if len(payload) > 0 && !st.push(payload) {
+			m.removeStream(id)
+			st.abort()
+			_ = m.writeFrame(frameClose, id, nil)
 		}
 	case frameData:
 		if st := m.stream(id); st != nil {
 			if !st.push(payload) {
-				return false
+				// 单流缓冲超限：中止该子流并通知对端，避免整条复用连接被关闭。
+				m.removeStream(id)
+				st.abort()
+				_ = m.writeFrame(frameClose, id, nil)
 			}
 		}
 	case frameClose:
@@ -353,22 +373,28 @@ func (s *Stream) remoteClose() {
 	signal(s.readSig)
 }
 
+// setWindow 累加对端授予的发送额度（正数增量）。
+// 旧实现把对端"剩余接收缓冲"当作绝对值覆盖 sendWin，未计入在途字节，
+// 高吞吐时会多发导致对端 push 超限；改为信用增量后收发双方严格守恒。
 func (s *Stream) setWindow(w int) {
-	if w < 0 {
-		w = 0
+	if w <= 0 {
+		return
 	}
 	s.mu.Lock()
-	s.sendWin = w
+	s.sendWin += w
+	if s.sendWin > maxStreamBuf {
+		s.sendWin = maxStreamBuf
+	}
 	s.mu.Unlock()
 	signal(s.winSig)
 }
 
-func (s *Stream) windowLeft() int {
-	w := initialWindow - len(s.rbuf)
-	if w < 0 {
-		w = 0
-	}
-	return w
+// abort 在本端中止子流（对端违规/缓冲超限时使用），不关闭整条复用连接。
+func (s *Stream) abort() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	signal(s.readSig)
 }
 
 // Read 实现 net.Conn。
@@ -381,9 +407,9 @@ func (s *Stream) Read(p []byte) (int, error) {
 		if len(s.rbuf) > 0 {
 			n := copy(p, s.rbuf)
 			s.rbuf = s.rbuf[n:]
-			win := s.windowLeft()
 			s.mu.Unlock()
-			_ = s.m.writeFrame(frameWindow, s.id, encodeWindow(win))
+			// 按实际消费字节数返还信用，发送端累加后继续发送。
+			_ = s.m.writeFrame(frameWindow, s.id, encodeWindow(n))
 			return n, nil
 		}
 		if s.closed {

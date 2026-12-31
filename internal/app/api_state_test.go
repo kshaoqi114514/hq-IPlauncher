@@ -1,11 +1,10 @@
 package app
 
 import (
+	"hqip/internal/p2p"
 	"strings"
 	"testing"
 	"testing/fstest"
-
-	"hqip/internal/p2p"
 )
 
 // TestBadAccessCodeSetsErrorPhase 坏连接码被同步拒绝后，p2p.phase 不能停留在 connecting，
@@ -32,9 +31,6 @@ func TestBadAccessCodeSetsErrorPhase(t *testing.T) {
 	}
 	if !strings.Contains(st.P2P.Error, "连接码") {
 		t.Fatalf("p2p.error 应包含失败原因，实际：%q", st.P2P.Error)
-	}
-	if st.Error == "" {
-		t.Fatal("顶层 error 应有值")
 	}
 	if st.ActiveMode != "" || st.Running || st.Busy {
 		t.Fatalf("失败后不应残留运行状态：active=%q running=%v busy=%v", st.ActiveMode, st.Running, st.Busy)

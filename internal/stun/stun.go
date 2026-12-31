@@ -247,8 +247,3 @@ func queryConn(ctx context.Context, conn *net.UDPConn, addr *net.UDPAddr, opts O
 		return out, nil
 	}
 }
-
-// ParseResponse 导出给测试使用：解析一条 STUN 响应。
-func ParseResponse(msg []byte) (netip.AddrPort, error) {
-	return parseMapped(msg)
-}

@@ -2,25 +2,17 @@ package p2p
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
-	"io"
+	"hqip/internal/nat"
+	"hqip/internal/proto"
+	"hqip/internal/tlsutil"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"hqip/internal/aeadchan"
-	"hqip/internal/frag"
-	"hqip/internal/link"
-	"hqip/internal/mux"
-	"hqip/internal/nat"
-	"hqip/internal/proto"
-	"hqip/internal/rudp"
-	"hqip/internal/tlsutil"
 )
 
 var (
@@ -211,6 +203,12 @@ func (a *AccessSession) failureReason(err error) string {
 	default:
 		msg := fmt.Sprintf("打洞失败（本机 %s / 对端 %s）：可能 UDP 被封锁、处于运营商大内网（CGNAT）或防火墙拦截；请重试，或改用公网 IP 中转模式",
 			st.NATLabel, st.PeerNAT)
+		// 附带底层失败原因（例如 TCP 各候选的最后错误），避免界面只有笼统提示无从排查。
+		if err != nil {
+			if detail := strings.TrimSpace(err.Error()); detail != "" {
+				msg += "；最近错误：" + detail
+			}
+		}
 		if !hasUPnP && !hasIPv6 {
 			msg += "。对端未建立 UPnP 映射且无公网 IPv6，请在路由器开启 UPnP，或改用中转模式"
 		}
@@ -309,416 +307,6 @@ func isConnRefused(err error) bool {
 		strings.Contains(msg, "积极拒绝")
 }
 
-func (a *AccessSession) tryTCP(ctx context.Context) (*established, string, error) {
-	list := orderCandidates(a.code.Cand, "tcp", map[string]int{"ipv6": 0, "lan": 1, "upnp": 2, "wan": 3, "pred": 4})
-	if len(list) == 0 {
-		return nil, "", errors.New("连接码中没有 TCP 候选地址")
-	}
-	for _, c := range list {
-		if !a.running() || ctx.Err() != nil {
-			return nil, "", ErrStopped
-		}
-		a.setStatus(func(st *Status) { st.Message = "尝试 TCP 直连 " + c.Addr })
-		// 局域网候选给稍长的拨号超时：Windows 对本机网卡地址上已关闭端口的拒绝
-		// 要 ~2s 才返回（RST），1.5s 超时会被误判成普通超时；同时这也让“对端
-		// 端口已关闭”的判断能落在同一轮拨号内。
-		dialTimeout := 1500 * time.Millisecond
-		if c.Kind == "lan" {
-			dialTimeout = 2500 * time.Millisecond
-		}
-		d := net.Dialer{Timeout: dialTimeout}
-		conn, err := d.DialContext(ctx, "tcp", c.Addr)
-		if err != nil {
-			a.logf("TCP 候选 %s 不可达：%v", c.Addr, err)
-			// 直达候选明确返回 RST：对端主机在线但监听端口已关闭，说明共享端已停止
-			// 或该连接码已被其他设备使用，再走 UDP 打洞 / 等回执没有意义。
-			if isConnRefused(err) && directCandidate(c.Kind) {
-				a.logf("TCP 直连被拒绝：对端端口已关闭（共享端已停止或连接码已被使用）")
-				return nil, "", ErrCodeUsed
-			}
-			continue
-		}
-		est, err := a.handshakeTCP(conn)
-		if err != nil {
-			_ = conn.Close()
-			a.logf("TCP 候选 %s 握手失败：%v", c.Addr, err)
-			// 证书指纹与连接码不一致：连接码被篡改或已不是对方的码，继续试别的
-			// 候选或等回执都没有意义，直接失败并给出明确提示。
-			if errors.Is(err, ErrFingerprintMismatch) {
-				a.logf("共享端证书指纹与连接码不一致：连接码可能被篡改，停止尝试")
-				return nil, "", ErrFingerprintMismatch
-			}
-			if isConnRefused(err) && directCandidate(c.Kind) {
-				return nil, "", ErrCodeUsed
-			}
-			continue
-		}
-		return est, pathForKind(c.Kind, "tcp"), nil
-	}
-	return nil, "", errors.New("TCP 直连未成功")
-}
-
-func (a *AccessSession) handshakeTCP(conn net.Conn) (*established, error) {
-	kp, err := aeadchan.NewKeyPair()
-	if err != nil {
-		return nil, err
-	}
-	var nonce [8]byte
-	if _, err := randRead(nonce[:]); err != nil {
-		return nil, err
-	}
-	m := &punchMsg{role: roleAccess, id: a.codeID, nonce: nonce, pub: kp.Pub, fp: a.id.Fingerprint}
-	pkt, err := encodePunch(m, a.mac)
-	if err != nil {
-		return nil, err
-	}
-	_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
-	if _, err := conn.Write(pkt); err != nil {
-		return nil, err
-	}
-	reply := make([]byte, punchLen)
-	if _, err := io.ReadFull(conn, reply); err != nil {
-		return nil, errors.New("未收到共享端应答")
-	}
-	rm, err := decodePunch(reply, a.mac, roleShare)
-	if err != nil {
-		return nil, err
-	}
-	if rm.id != a.codeID {
-		return nil, errors.New("应答会话 ID 不匹配")
-	}
-	if subtle.ConstantTimeCompare(rm.fp[:], a.pin[:]) != 1 {
-		return nil, ErrFingerprintMismatch
-	}
-	_ = conn.SetDeadline(time.Time{})
-	tc, err := tlsClient(conn, a.id, a.pin)
-	if err != nil {
-		// TLS 指纹固定校验（tlsutil.checkPin）发现证书指纹不匹配时同样属于篡改/过期码。
-		if strings.Contains(err.Error(), "指纹") {
-			return nil, ErrFingerprintMismatch
-		}
-		return nil, err
-	}
-	if err := verifyPeerFP(tc, rm.fp); err != nil {
-		_ = tc.Close()
-		return nil, ErrFingerprintMismatch
-	}
-	mc := mux.NewClient(tc)
-	return &established{
-		tc:       tc,
-		mc:       mc,
-		dg:       frag.New(muxDatagram{m: mc}, aeadchan.MaxPlaintext),
-		path:     "TCP 直连",
-		peerAddr: conn.RemoteAddr().String(),
-		sas:      tlsutil.SAS(a.psk, rm.fp, a.id.Fingerprint),
-	}, nil
-}
-
-// udpTargets 生成 UDP 打洞目标，含对称 NAT 端口预测。
-func (a *AccessSession) udpTargets() []*net.UDPAddr {
-	list := orderCandidates(a.code.Cand, "udp", map[string]int{"ipv6": 0, "lan": 1, "upnp": 2, "wan": 3})
-	var out []*net.UDPAddr
-	seen := map[string]bool{}
-	add := func(addr string) {
-		if seen[addr] || len(out) >= 64 {
-			return
-		}
-		ra, err := net.ResolveUDPAddr("udp4", addr)
-		if err != nil {
-			return
-		}
-		seen[addr] = true
-		out = append(out, ra)
-	}
-	for _, c := range list {
-		add(c.Addr)
-	}
-	// 对称 NAT：按固定步长预测端口。
-	if a.code.NAT == "NAT4" {
-		for _, c := range list {
-			host, portStr, err := net.SplitHostPort(c.Addr)
-			if err != nil || c.Kind != "wan" {
-				continue
-			}
-			port, err := strconv.Atoi(portStr)
-			if err != nil {
-				continue
-			}
-			for _, p := range predictPorts(port, 1, 8) {
-				add(net.JoinHostPort(host, strconv.Itoa(p)))
-			}
-		}
-	}
-	return out
-}
-
-// parseReply 校验收到的共享端打洞报文：角色、会话 ID、证书指纹都必须匹配连接码。
-func (a *AccessSession) parseReply(pkt []byte) (*punchMsg, bool) {
-	if len(pkt) != punchLen {
-		return nil, false
-	}
-	rm, err := decodePunch(pkt, a.mac, roleShare)
-	if err != nil || rm.id != a.codeID {
-		return nil, false
-	}
-	if subtle.ConstantTimeCompare(rm.fp[:], a.pin[:]) != 1 {
-		return nil, false
-	}
-	return rm, true
-}
-
-// replyFPMismatch 判断一个未通过 parseReply 的报文是否其实是共享端发来的合法打洞应答，
-// 只是其证书指纹与连接码里固定的不一致（连接码被篡改或已重新生成过）。
-func (a *AccessSession) replyFPMismatch(pkt []byte) bool {
-	if len(pkt) != punchLen {
-		return false
-	}
-	rm, err := decodePunch(pkt, a.mac, roleShare)
-	if err != nil || rm.id != a.codeID {
-		return false
-	}
-	return subtle.ConstantTimeCompare(rm.fp[:], a.pin[:]) != 1
-}
-
-// tryUDP 先直接向共享端候选地址打洞；超时后转入回执打洞阶段。
-//
-// 双方都在端口受限 NAT（NAT3）后时，共享端 NAT 会丢弃访问端发来的首包，
-// 直接打洞不可能成功；此时把携带本机公网映射地址的回执码（HQ2-）交回共享端，
-// 由共享端先向访问端出站打开它自己的 NAT 过滤，访问端保持同一套接字与映射，
-// 收到共享端打洞报文后即可建立隧道。
-func (a *AccessSession) tryUDP(ctx context.Context) (*established, string, error) {
-	targets := a.udpTargets()
-	if len(targets) == 0 {
-		return nil, "", errors.New("连接码中没有 UDP 候选地址")
-	}
-	a.logf("开始 UDP 打洞：%d 个目标地址", len(targets))
-	uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return nil, "", errors.New("无法创建 UDP 打洞套接字")
-	}
-	taken := false
-	defer func() {
-		if !taken {
-			_ = uc.Close()
-		}
-	}()
-
-	kp, err := aeadchan.NewKeyPair()
-	if err != nil {
-		return nil, "", err
-	}
-	var nonce [8]byte
-	if _, err := randRead(nonce[:]); err != nil {
-		return nil, "", err
-	}
-	m := &punchMsg{role: roleAccess, id: a.codeID, nonce: nonce, pub: kp.Pub, fp: a.id.Fingerprint}
-	pkt, err := encodePunch(m, a.mac)
-	if err != nil {
-		return nil, "", err
-	}
-
-	buf := make([]byte, 2048)
-
-	// 阶段一：直接打洞。对端为全锥 NAT、公网直连或已建立 UPnP 映射时在此成功。
-	deadline := time.Now().Add(udpDirectWindow)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	nextSend := time.Now()
-	rounds := 0
-	for time.Now().Before(deadline) {
-		if !a.running() || ctx.Err() != nil {
-			return nil, "", ErrStopped
-		}
-		if !time.Now().Before(nextSend) {
-			rounds++
-			for _, t := range targets {
-				_, _ = uc.WriteToUDP(pkt, t)
-			}
-			a.setRounds(rounds)
-			nextSend = time.Now().Add(300 * time.Millisecond)
-		}
-		_ = uc.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
-		n, from, err := uc.ReadFromUDP(buf)
-		if err != nil {
-			continue
-		}
-		rm, ok := a.parseReply(buf[:n])
-		if !ok {
-			if a.replyFPMismatch(buf[:n]) {
-				a.logf("UDP 应答的证书指纹与连接码不一致：连接码可能被篡改")
-				return nil, "", ErrFingerprintMismatch
-			}
-			continue
-		}
-		est, err := a.handshakeUDP(uc, from, rm, nonce[:], kp, pkt)
-		if err != nil {
-			a.logError("UDP 打洞握手失败：%v", err)
-			return nil, "", err
-		}
-		taken = true
-		return est, "UDP 打洞", nil
-	}
-	if !a.running() || ctx.Err() != nil {
-		return nil, "", ErrStopped
-	}
-	// 对称 NAT（NAT4）下按回执打洞成功率极低，保持原有的快速失败提示。
-	if a.code.NAT == "NAT4" || a.Status().NATKind == "NAT4" {
-		return nil, "", errors.New("UDP 打洞超时")
-	}
-
-	// 阶段二：回执打洞。生成回执码并等待共享端按回执主动打洞。
-	receipt, rerr := a.buildReceipt(uc)
-	if rerr != nil {
-		a.logf("生成回执码失败：%v", rerr)
-		return nil, "", errors.New("UDP 打洞超时")
-	}
-	a.setStatus(func(st *Status) {
-		st.Phase = PhaseAwaitReceipt
-		st.Receipt = receipt
-		st.Message = "直连未成功：请把回执码发回给共享端，由共享端粘贴后继续打洞"
-	})
-	a.logf("直连未成功，已生成回执码（HQ2-），等待共享端按回执码发起打洞")
-
-	waitUntil := time.Unix(a.code.EXP, 0)
-	if lim := time.Now().Add(proto.ReceiptTTL); waitUntil.After(lim) {
-		waitUntil = lim
-	}
-	nextSend = time.Now()
-	for time.Now().Before(waitUntil) {
-		if !a.running() || ctx.Err() != nil {
-			return nil, "", ErrStopped
-		}
-		if !time.Now().Before(nextSend) {
-			// 持续向共享端候选地址发包：保持本机 NAT 映射，并确保本机 NAT 放行共享端地址。
-			for _, t := range targets {
-				_, _ = uc.WriteToUDP(pkt, t)
-			}
-			nextSend = time.Now().Add(receiptPunchInterval)
-		}
-		_ = uc.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, from, err := uc.ReadFromUDP(buf)
-		if err != nil {
-			continue
-		}
-		rm, ok := a.parseReply(buf[:n])
-		if !ok {
-			if a.replyFPMismatch(buf[:n]) {
-				a.logf("UDP 应答的证书指纹与连接码不一致：连接码可能被篡改")
-				return nil, "", ErrFingerprintMismatch
-			}
-			continue
-		}
-		est, err := a.handshakeUDP(uc, from, rm, nonce[:], kp, pkt)
-		if err != nil {
-			a.logError("回执打洞握手失败：%v", err)
-			return nil, "", err
-		}
-		taken = true
-		return est, "UDP 回执打洞", nil
-	}
-	return nil, "", ErrReceiptTimeout
-}
-
-// buildReceipt 在打洞套接字上探测本机公网映射，生成回执码（HQ2-）。
-func (a *AccessSession) buildReceipt(uc *net.UDPConn) (string, error) {
-	servers := a.cfg.STUN
-	if len(servers) == 0 {
-		servers = defaultSTUN()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	mapped := stunMapped(ctx, uc, servers)
-	cancel()
-	if !mapped.IsValid() {
-		return "", errors.New("STUN 未返回本机映射地址")
-	}
-	cands := []proto.Candidate{{Net: "udp", Kind: "wan", Addr: mapped.String()}}
-	port := uc.LocalAddr().(*net.UDPAddr).Port
-	lan, _ := localIPs()
-	for _, ip := range lan {
-		addr, err := proto.JoinHostPort(ip, port)
-		if err != nil {
-			continue
-		}
-		cands = append(cands, proto.Candidate{Net: "udp", Kind: "lan", Addr: addr})
-	}
-	now := time.Now()
-	exp := a.code.EXP
-	if lim := now.Add(proto.ReceiptTTL).Unix(); exp > lim {
-		exp = lim
-	}
-	if exp <= now.Unix() {
-		return "", errors.New("连接码已过期")
-	}
-	natKind := a.Status().NATKind
-	if natKind == "" {
-		natKind = "unknown"
-	}
-	r := &proto.Receipt{
-		V:    proto.ReceiptVersion,
-		ID:   a.code.ID,
-		NAT:  natKind,
-		Cand: cands,
-		FP:   a.id.FPHex(),
-		IAT:  now.Unix(),
-		EXP:  exp,
-	}
-	return r.Encode(a.psk)
-}
-
-// handshakeUDP 在打洞套接字上建立 RUDP + TLS + 加密数据报通道。
-// selfPkt 是本端打洞报文：接管套接字前补发几次，确保共享端已记录本端公钥与 nonce
-// （共享端按回执主动打洞时，可能先收到可靠层首包，之后才收到打洞报文）。
-func (a *AccessSession) handshakeUDP(uc *net.UDPConn, from *net.UDPAddr, rm *punchMsg, nonce []byte, kp *aeadchan.KeyPair, selfPkt []byte) (*established, error) {
-	secret, err := kp.Shared(rm.pub)
-	if err != nil {
-		return nil, err
-	}
-	sendKey, recvKey, err := sessionKeys(secret, a.codeID[:], nonce, rm.nonce[:], false)
-	if err != nil {
-		return nil, err
-	}
-	for i := 0; i < 3; i++ {
-		_, _ = uc.WriteToUDP(selfPkt, from)
-		if i < 2 {
-			time.Sleep(30 * time.Millisecond)
-		}
-	}
-	lm := link.New(uc, from)
-	sess := rudp.NewSession(lm.Endpoint(link.MagicRudp), rudp.RoleClient)
-	hctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := sess.Run(hctx); err != nil {
-		_ = lm.Close()
-		return nil, errors.New("UDP 可靠层握手失败")
-	}
-	tc, err := tlsClient(rudp.NewConn(sess), a.id, a.pin)
-	if err != nil {
-		_ = lm.Close()
-		return nil, err
-	}
-	if err := verifyPeerFP(tc, rm.fp); err != nil {
-		_ = tc.Close()
-		_ = lm.Close()
-		return nil, err
-	}
-	ch, err := aeadchan.NewChannel(lm.Endpoint(link.MagicDgram), sendKey, recvKey)
-	if err != nil {
-		_ = tc.Close()
-		_ = lm.Close()
-		return nil, err
-	}
-	mc := mux.NewClient(tc)
-	return &established{
-		tc:       tc,
-		mc:       mc,
-		dg:       frag.New(linkDatagram{ch: ch}, aeadchan.MaxPlaintext),
-		path:     "UDP 打洞",
-		peerAddr: from.String(),
-		sas:      tlsutil.SAS(a.psk, rm.fp, a.id.Fingerprint),
-	}, nil
-}
-
 func pathForKind(kind, network string) string {
 	switch kind {
 	case "ipv6":
@@ -744,10 +332,10 @@ func (a *AccessSession) activate(est *established, path, protoName, host string,
 	a.mc = est.mc
 	a.mu.Unlock()
 	if a.tcpLn != nil {
-		go serveLocalTCP(a.tcpLn, est.mc)
+		go serveLocalTCP(a.tcpLn, est.mc, a.logf)
 	}
 	if a.udpLn != nil {
-		newVisitorUDP(a.udpLn, est.dg)
+		newVisitorUDP(a.udpLn, est.dg, a.logf)
 	}
 	peerNAT := nat.ParseKind(a.code.NAT).Label()
 	addr := net.JoinHostPort(host, strconv.Itoa(port))

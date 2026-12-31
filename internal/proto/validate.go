@@ -58,26 +58,26 @@ func ValidatePortRange(start, end int) error {
 	return nil
 }
 
-// ValidateTunnel 校验一条隧道的端口与协议组合。
-// proto 为 both 时要求 TCP 与 UDP 使用同一组端口（本函数只看同一组字段，天然满足）。
-func ValidateTunnel(proto, portMode string, start, end int) error {
-	if _, err := NormalizeProto(proto); err != nil {
-		return err
+// ValidTunnelID 校验隧道 ID：长度 1-32，仅允许字母、数字、连字符与下划线。
+// 配置解析、管理 API 与中转服务端登记共用同一套规则，避免异常字符进入
+// 日志、状态快照与界面。
+func ValidTunnelID(id string) bool {
+	if len(id) == 0 || len(id) > 32 {
+		return false
 	}
-	switch portMode {
-	case "single":
-		if !ValidPort(start) {
-			return errors.New("端口超出 1-65535 范围")
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
 		}
-		return nil
-	case "range":
-		return ValidatePortRange(start, end)
-	default:
-		return errors.New("端口模式必须是单端口或端口范围")
 	}
+	return true
 }
 
-// ValidHost 校验主机名/IP 文本，拒绝包含协议头、路径或控制字符的输入。
+// ValidHost 校验主机名/IP 文本：IP 直接接受；主机名按 DNS 标签规则校验
+// （每段非空且不超过 63 字符、不以连字符开头结尾、仅字母数字/连字符/下划线），
+// 拒绝协议头、路径、连续点（a..b）、前导连字符（-foo）与控制字符。
 func ValidHost(h string) bool {
 	if h == "" || len(h) > 253 {
 		return false
@@ -89,13 +89,25 @@ func ValidHost(h string) bool {
 	if net.ParseIP(base) != nil {
 		return true
 	}
-	for _, r := range h {
-		if r <= 0x20 || r == 0x7f || r == '/' || r == '\\' || r == '@' || r == ':' {
+	name := strings.TrimSuffix(h, ".")
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 {
 			return false
 		}
-	}
-	if strings.Contains(h, "://") {
-		return false
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '-' || c == '_'
+			if !ok {
+				return false
+			}
+		}
 	}
 	return true
 }
